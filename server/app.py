@@ -142,6 +142,39 @@ def create_app() -> Flask:
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
+    # --- blueprints ---------------------------------------------------------
+    #
+    # Registered inline, each with a comment saying what gates it, following
+    # acharya-ai's create_app. There is no auto-discovery: a reader should be
+    # able to see every route namespace and its guard in one place.
+
+    # Sign in, sign out, me, change password. The only blueprint with routes
+    # reachable without a session -- login necessarily is.
+    from server.auth.routes import auth_bp
+    app.register_blueprint(auth_bp)
+
+    # Faculty case labs and the console's reads. faculty_required throughout.
+    from server.labs.routes import labs_bp
+    app.register_blueprint(labs_bp)
+
+    # Cohorts and the student roster, including issuing credentials.
+    from server.cohorts.routes import cohorts_bp
+    app.register_blueprint(cohorts_bp)
+
+    # Evaluations and reports. Read-only until Phase 4.
+    from server.reports.routes import reports_bp
+    app.register_blueprint(reports_bp)
+
+    # The faculty dashboard. One endpoint; nothing on the screen recomputes.
+    from server.dashboard.routes import dashboard_bp
+    app.register_blueprint(dashboard_bp)
+
+    # The student surface: a list of assignments, and one session.
+    # student_required refuses a faculty session as firmly as the faculty
+    # guards refuse a student one.
+    from server.student_portal.routes import student_bp
+    app.register_blueprint(student_bp)
+
     # --- routes -------------------------------------------------------------
 
     @app.get("/health")

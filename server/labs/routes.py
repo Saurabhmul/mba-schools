@@ -1,0 +1,298 @@
+"""The faculty case-lab surface: the lab list, and the console's reads.
+
+Phase 1B builds the screens and saves what they collect. **Nothing here calls a
+model.** Case upload, parsing, the vision pass and the prompt compiler are
+Phase 2; the guardrail screen writes a versioned config object and does nothing
+else with it, exactly as the execution plan specifies.
+
+Every query goes through ``scope_to_tenant``, and every single-row fetch through
+``load_tenant_scoped``, which returns None so the caller can 404. A 403 on
+another university's case id would confirm that the case exists.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+
+from flask import Blueprint, jsonify, request
+from sqlalchemy import func
+
+from server.audit import audit
+from server.auth.guards import faculty_required, requires_permission
+from server.auth.session import current_user
+from server.models import (
+    Assignment,
+    AssignmentQuestion,
+    Case,
+    CaseExhibit,
+    CaseQuestion,
+    Cohort,
+    GuardrailConfig,
+    Session,
+    db,
+    utcnow,
+)
+from server.tenancy import current_tenant_id_or_403, load_tenant_scoped, scope_to_tenant
+
+labs_bp = Blueprint("labs", __name__, url_prefix="/api/labs")
+
+
+def _window_state(assignment, now=None):
+    """Derived, never stored. ``now`` is always an argument.
+
+    Copied from acharya-ai's online tests: "There is no scheduler.
+    scheduled / live / completed are derived." Two consequences worth having --
+    there is no cron to go wrong, and every window-boundary test is a pure
+    function call rather than a clock mock.
+    """
+    now = now or utcnow()
+    if assignment.status != "published":
+        return "draft"
+    if assignment.opens_at and now < assignment.opens_at:
+        return "scheduled"
+    if assignment.closes_at and now >= assignment.closes_at:
+        return "closed"
+    return "open"
+
+
+def _lab_row(assignment, counts, now):
+    cohort = assignment.cohort
+    total, submitted = counts.get(assignment.id, (0, 0))
+    config = assignment.guardrail_config
+    return {
+        **assignment.to_dict(),
+        "window_state": _window_state(assignment, now),
+        "case": {"id": assignment.case_id,
+                 "title": assignment.case.title if assignment.case else None},
+        "cohort": {"id": cohort.id, "name": cohort.name, "programme": cohort.programme}
+        if cohort else None,
+        "sessions": {"total": total, "submitted": submitted},
+        # "6 of 6 set" in the design. The three locked rails are not counted:
+        # they are not set by anyone.
+        "rails_set": 7,
+        "challenge_strength": config.challenge_strength if config else None,
+        "drafting": config.drafting if config else None,
+    }
+
+
+def _session_counts(assignment_ids):
+    """Totals per assignment, in one query rather than one per row."""
+    if not assignment_ids:
+        return {}
+    rows = (
+        db.session.query(
+            Session.assignment_id,
+            func.count(Session.id),
+            func.count(Session.submitted_at),
+        )
+        .filter(Session.assignment_id.in_(assignment_ids))
+        .group_by(Session.assignment_id)
+        .all()
+    )
+    return {aid: (total, submitted) for aid, total, submitted in rows}
+
+
+@labs_bp.get("")
+@faculty_required
+@requires_permission("assignment:view")
+def list_labs():
+    """Every lab the school has set."""
+    now = utcnow()
+    q = scope_to_tenant(Assignment.query, Assignment)
+
+    status = (request.args.get("status") or "").strip()
+    if status in ("draft", "published"):
+        q = q.filter(Assignment.status == status)
+    cohort_id = request.args.get("cohort_id", type=int)
+    if cohort_id:
+        q = q.filter(Assignment.cohort_id == cohort_id)
+    search = (request.args.get("q") or "").strip()
+    if search:
+        q = q.filter(Assignment.title.ilike(f"%{search}%"))
+
+    rows = q.order_by(Assignment.created_at.desc()).all()
+    counts = _session_counts([a.id for a in rows])
+    labs = [_lab_row(a, counts, now) for a in rows]
+
+    # The three KPI tiles from the design. The third one is the retention policy
+    # made visible, which is deliberate: it is the only place a teacher sees
+    # that cases expire before one does.
+    tenant_id = current_tenant_id_or_403()
+    awaiting = (
+        db.session.query(func.count(Session.id))
+        .filter(Session.tenant_id == tenant_id, Session.status == "submitted")
+        .scalar()
+    )
+    due_soon = (
+        db.session.query(func.count(Case.id))
+        .filter(Case.tenant_id == tenant_id,
+                Case.retention_until.isnot(None),
+                Case.retention_until <= now + timedelta(days=30))
+        .scalar()
+    )
+    return jsonify(
+        labs=labs,
+        kpis={"labs_this_term": len(rows),
+              "sessions_awaiting_evaluation": awaiting or 0,
+              "cases_due_for_deletion_in_30_days": due_soon or 0},
+    )
+
+
+@labs_bp.get("/<int:assignment_id>")
+@faculty_required
+@requires_permission("assignment:view")
+def get_lab(assignment_id: int):
+    assignment = load_tenant_scoped(Assignment, assignment_id)
+    if assignment is None:
+        return jsonify(error="not_found"), 404
+
+    case = assignment.case
+    config = assignment.guardrail_config
+    chosen = [aq.case_question.to_dict() for aq in assignment.questions]
+    return jsonify(
+        lab=_lab_row(assignment, _session_counts([assignment.id]), utcnow()),
+        case={
+            **case.to_dict(),
+            "questions": [q.to_dict() for q in case.questions],
+            "exhibits": [e.to_dict() for e in
+                         CaseExhibit.query.filter_by(case_id=case.id)
+                         .order_by(CaseExhibit.ordinal).all()],
+        },
+        chosen_questions=chosen,
+        guardrail_config=config.to_config_dict() if config else None,
+    )
+
+
+@labs_bp.get("/cases")
+@faculty_required
+@requires_permission("case:view")
+def list_cases():
+    """The case picker. Tenant-scoped, and there is no browsable catalogue
+    beyond it: Teevrix holds no case material and no case crosses a tenant."""
+    rows = scope_to_tenant(Case.query, Case).order_by(Case.created_at.desc()).all()
+    return jsonify(cases=[{**c.to_dict(), "question_count": c.questions.count()} for c in rows])
+
+
+@labs_bp.get("/cases/<int:case_id>")
+@faculty_required
+@requires_permission("case:view")
+def get_case(case_id: int):
+    """One case, with its questions and exhibits.
+
+    What the console's question step reads. Separate from the lab detail
+    endpoint because a case exists before any lab asks anything of it.
+    """
+    case = load_tenant_scoped(Case, case_id)
+    if case is None:
+        return jsonify(error="not_found"), 404
+    exhibits = (CaseExhibit.query.filter_by(case_id=case.id)
+                .order_by(CaseExhibit.ordinal).all())
+    return jsonify(
+        case=case.to_dict(),
+        questions=[q.to_dict() for q in case.questions],
+        exhibits=[e.to_dict() for e in exhibits],
+    )
+
+
+@labs_bp.post("/guardrail-configs")
+@faculty_required
+@requires_permission("guardrail:manage")
+def create_guardrail_config():
+    """Save a rail configuration as a NEW version.
+
+    **Never an update.** A config is immutable once a session has started under
+    it, so a change writes the next version and in-flight sessions keep the one
+    they began with. Without this an evaluation cannot be explained and a grade
+    appeal cannot be answered.
+
+    The three locked rails are not accepted from the request at all. They are
+    not configurable by any teacher or admin, and silently ignoring an attempt
+    would be worse than refusing it -- so a request that tries is a 400.
+    """
+    tenant_id = current_tenant_id_or_403()
+    body = request.get_json(silent=True) or {}
+
+    for locked in ("H1", "H2", "H3", "locked"):
+        if locked in body:
+            return jsonify(
+                error="locked_rail",
+                message="H1, H2 and H3 are set by the platform and cannot be configured.",
+            ), 400
+
+    if body.get("interaction_mode") not in (None, "text"):
+        return jsonify(error="unsupported",
+                       message="Voice is not available in this version."), 400
+
+    next_version = (
+        db.session.query(func.coalesce(func.max(GuardrailConfig.version), 0))
+        .filter(GuardrailConfig.tenant_id == tenant_id).scalar()
+    ) + 1
+
+    config = GuardrailConfig(
+        tenant_id=tenant_id,
+        version=next_version,
+        explain_concepts=bool(body.get("explain_concepts", True)),
+        case_background=bool(body.get("case_background", True)),
+        challenge_strength=body.get("challenge_strength") or "moderate",
+        allow_outside_info=bool(body.get("allow_outside_info", False)),
+        require_position_first=bool(body.get("require_position_first", True)),
+        comment_on_writing=bool(body.get("comment_on_writing", True)),
+        drafting=body.get("drafting") or "off",
+        interaction_mode="text",
+        created_by_user_id=current_user().id,
+    )
+    db.session.add(config)
+    audit("guardrail_config.create", target_type="guardrail_config",
+          target_id=next_version, meta={"version": next_version})
+    db.session.commit()
+    return jsonify(guardrail_config=config.to_config_dict(), id=config.id), 201
+
+
+@labs_bp.post("")
+@faculty_required
+@requires_permission("assignment:manage")
+def create_lab():
+    """Create or update a draft lab.
+
+    One question per assignment in v1, enforced here. The schema holds a list
+    so the design's multi-select works unchanged later, but the compiler, the
+    output validator's H1 check and the evaluation rubric are all written
+    against a single assigned question.
+    """
+    tenant_id = current_tenant_id_or_403()
+    body = request.get_json(silent=True) or {}
+
+    case = load_tenant_scoped(Case, body.get("case_id"))
+    if case is None:
+        return jsonify(error="not_found", message="That case does not exist."), 404
+    config = load_tenant_scoped(GuardrailConfig, body.get("guardrail_config_id"))
+    if config is None:
+        return jsonify(error="not_found", message="That rail configuration does not exist."), 404
+
+    question_ids = body.get("case_question_ids") or []
+    if len(question_ids) != 1:
+        return jsonify(
+            error="one_question_only",
+            message="A lab asks exactly one question in this version.",
+        ), 400
+    question = load_tenant_scoped(CaseQuestion, question_ids[0])
+    if question is None or question.case_id != case.id:
+        return jsonify(error="not_found", message="That question does not exist."), 404
+
+    cohort = load_tenant_scoped(Cohort, body.get("cohort_id")) if body.get("cohort_id") else None
+
+    assignment = Assignment(
+        tenant_id=tenant_id, case_id=case.id,
+        cohort_id=cohort.id if cohort else None,
+        guardrail_config_id=config.id,
+        title=(body.get("title") or case.title)[:300],
+        status="draft",
+        retention_months=int(body.get("retention_months") or 12),
+        created_by_user_id=current_user().id,
+    )
+    db.session.add(assignment)
+    db.session.flush()
+    db.session.add(AssignmentQuestion(assignment_id=assignment.id,
+                                      case_question_id=question.id, ordinal=0))
+    audit("assignment.create", target_type="assignment", target_id=assignment.id)
+    db.session.commit()
+    return jsonify(lab=_lab_row(assignment, {}, utcnow())), 201
