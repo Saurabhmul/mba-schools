@@ -53,6 +53,12 @@ services:
       # The ONLY source of the CORS allowlist. Nothing is appended implicitly and
       # it is never "*", so dev origins have to be named. Both spellings, because
       # the browser treats them as distinct origins.
+      # Encrypts the passwords faculty issue to students, so they can be read
+      # back and handed over -- there is no mailer in this product. OPTIONAL,
+      # unlike CASE_ENCRYPTION_KEY: losing it costs a round of password resets,
+      # not unrecoverable licensed material. So this one may be rotated.
+      CREDENTIAL_ENCRYPTION_KEY: "tSCVLur8nHEF4kDQ8gMQlibIRgNAY30gPpxCD99A6Yw="
+
       FRONTEND_URL: "http://localhost:5273,http://127.0.0.1:5273"
 
       # Object storage. Absent, the storage layer reports itself unconfigured and

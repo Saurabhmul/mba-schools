@@ -57,6 +57,24 @@ def case_encryption_key() -> str:
     return os.environ["CASE_ENCRYPTION_KEY"]
 
 
+# --- optional, and the asymmetry with the case key is deliberate ---------
+
+def credential_encryption_key() -> str | None:
+    """Encrypts the passwords faculty issue to students, so they can be read
+    back and handed over. There is no mailer in this product.
+
+    **Optional, unlike CASE_ENCRYPTION_KEY, because losing it is survivable.**
+    A lost credential key costs nothing but a round of password resets -- the
+    hash is still the authority and nobody is locked out of the product. A lost
+    case key means unrecoverable licensed material. So the case key is
+    hard-required and must never be rotated; this one may be.
+
+    Absent, the feature reports itself unavailable and no password is issued.
+    Nothing falls back to storing plaintext.
+    """
+    return os.getenv("CREDENTIAL_ENCRYPTION_KEY") or None
+
+
 # --- database ------------------------------------------------------------
 
 def database_url() -> str | None:
