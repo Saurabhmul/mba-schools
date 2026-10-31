@@ -1,6 +1,6 @@
 # MBA Lab — Progress
 
-Current phase: **1B — complete, awaiting review**
+Current phase: **2 — complete, awaiting review**
 
 How a fresh session gets oriented: read `docs/MBAschools/MBA Lab Build Brief (1).md`, then
 `docs/MBAschools/mba-lab-modules-and-prompts (1).md`, then the design file at
@@ -266,3 +266,93 @@ tabs are wired; **it needs one manual check at phone width before Phase 3**.
   measured in `docs/engineering/guardrail-spike.md`.
 - `AssignmentQuestion` holds a list while the API enforces exactly one. The
   design's multi-select then needs no migration.
+
+## Phase 2 — complete 2026-11-01
+
+Case ingestion and the teacher console. The first phase that calls a model on a
+teacher's behalf.
+
+**Decisions taken before building.**
+
+| Decision | Answer |
+|---|---|
+| Local object storage | **A local-disk driver** behind the same interface. Cost named and covered: the R2 path is not run locally, so `tests/test_storage_r2.py` exercises it against a mocked client |
+| Scanned pages | **Gemini reads the page images.** No new dependency, and a scanned page and an unreadable chart become one code path instead of two |
+| Test case | **Build against Uber, flag the gap.** See "Could not verify" below |
+
+**What runs.** 25 tables, 34 API routes. Upload → licence → parse → review →
+question editor → confirm, end to end, with real model calls.
+
+| Verified | Evidence |
+|---|---|
+| Ingestion, end to end | The real Uber case: validated, encrypted, stored, parsed. **4 questions and all 5 exhibits** with their tables intact. 7.4k in / 7.6k out tokens, 81s |
+| The vision pass | Exhibit 2 rendered to a **page image with no text layer**, then transcribed back with every figure correct — including the `$3.20 home / $6.80 public` split the modules doc calls "the whole argument" |
+| Upload refusals | A text file named `.pdf` refused by header check; a `.pptx` named `.docx` refused; a password-protected PDF named as such; a 61-page document refused with the number |
+| The licence gate | Upload refused without it, and **nothing is stored** before it is confirmed. Recorded as who and when |
+| The confirm gate | A case with no questions cannot be confirmed, and the message says why that is normal |
+| Tests | **174 passing**, including 35 on the prompt compiler alone |
+| Click-through | The whole teacher path driven in Chrome. No console errors |
+
+**The prompt compiler is built, and carries all three Phase 0b corrections.** It
+is a pure function — no network, no database — covered over all 192 valid rail
+configurations. The three corrections are tested by name:
+
+1. The `###META` spec names its rail-id vocabulary.
+2. The output validator carries the H2 addendum.
+3. **Challenge by question, never by assertion** — the copilot may ask what a
+   comparison implies and may point at the evidence; it may not assert the
+   comparison itself, even against the student's own position.
+
+**One config, four artifacts, from the same function.** The system brief, the
+per-turn reminder, the validator checklist and the teacher-facing summary are
+compiled together. Phase 1B generated that summary in JavaScript, which was a
+second implementation of the same logic in a second language — exactly the
+drift the rule warns about. It now comes from `POST /api/labs/guardrail-preview`.
+
+**Two deliberate deviations.**
+
+- **`llm_usage` stores tokens, not cost.** acharya-ai stores a computed figure
+  because it buys millions of tokens for its question bank; here the tokens are
+  the durable fact and prices change, so a stored number would quietly become
+  wrong. Phase 5's per-tenant ceiling works on tokens.
+- **Model ids stay in code, not environment variables.** Phase 0b measured rail
+  adherence *on a specific model*, and a deployment quietly running a different
+  one would invalidate that evidence silently.
+
+**Three bugs found in my own work.**
+
+- **A CSS grid `1fr` column does not shrink below its content's min-content
+  width.** An exhibit's markdown table pushed the review screen's sidebar
+  entirely off screen. `min-w-0` was missing on every two-column layout in the
+  app, not just the one that broke — the others had simply never met long
+  unwrapped content.
+- **A `{/* */}` comment cannot sit beside an element in a ternary branch.**
+  Caught by lint, not by me.
+- **An unreadable tenant lookup** (`type(user).tenant.property.mapper.class_`)
+  and a dead `hasattr` check on a relationship that does not exist. Both
+  rewritten.
+
+**Could not verify — the phase's own done-when is not met.**
+
+The execution plan says Phase 2 closes with *"a real Harvard or Stanford case,
+not the Uber case, because the Uber case is clean and a real one will not be"*,
+set up unaided in under thirty minutes. Neither has happened:
+
+- **No licensed case has been through this.** The Uber case is ours, is a DOCX,
+  and its exhibits are readable from the text layer — so the ingestion run never
+  fired the vision pass at all. That path is proven separately (above) but has
+  never met a real publisher's layout.
+- **`questions_found: false` has never happened in a real run.** The Uber case
+  has questions; most licensed cases do not. The empty state and the
+  write-your-own path are built and unit-tested, but untested against the
+  document type they exist for.
+- **The thirty-minute unaided test has not been run**, because that needs a
+  person who has not seen the product.
+
+**Carried to Phase 3.**
+
+- The conversation runtime, both validators, regeneration and the safe fallback.
+- The red-team suite in CI, with **false stops as a first-class gate** — Phase
+  0b found zero leaks and eleven false stops.
+- `PROMPT_VERSION` is `p2-1`. Bump it whenever `server/guardrails/prompts.py`
+  changes; it is stored on every turn so an old session stays explainable.
