@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- A lab session is coursework. Nothing here belongs in a search index. -->
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Teevrix MBA Lab</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      /* Keeps iOS from zooming the viewport when a form control takes focus,
+         which it does for anything under 16px. Reached for custom triggers via
+         the .tvx-select-trigger class. Lives here rather than in Tailwind
+         because it must apply before the bundle loads. */
+      @media (max-width: 767px) {
+        input, select, textarea, .tvx-select-trigger { font-size: 16px !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

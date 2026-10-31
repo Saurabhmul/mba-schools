@@ -1,0 +1,126 @@
+/* Design tokens — the vocabulary.
+ *
+ * Ported verbatim from acharya-ai's `design-system/tokens.css`. Every value was
+ * read off the running coaching product, and the MBA Lab's design file
+ * (`docs/Teevrix MBA case platform/MBA Lab.dc.html`) uses the same palette,
+ * type scale, radii and spacing — so this is one design language across two
+ * products, not a copy that will drift.
+ *
+ * THIS FILE AND `frontend/tailwind.config.js` MUST AGREE. Tailwind is the
+ * implementation; this is the description.
+ *
+ * The product is LIGHT-ONLY, by policy inherited from the same design system:
+ * "The sidebar is the single dark surface, and it is dark because it is chrome,
+ * not content. Do not design a dark variant of a screen." There are no `dark:`
+ * classes anywhere and no theme toggle.
+ */
+
+:root {
+  /* ---- Brand ------------------------------------------------------------
+   * Four names are aliased in tailwind.config.js and are the only colours in
+   * the app with semantic names. Everything else is Tailwind's palette. */
+  --brand-primary:        #3b82f6;  /* blue-500  — every primary action */
+  --brand-primary-dark:   #2563eb;  /* blue-600  — its hover only */
+  --brand-sidebar:        #0f172a;  /* slate-900 — the nav rail */
+  --brand-sidebar-hover:  #1e293b;  /* slate-800 */
+  --brand-sidebar-active: #3b82f6;  /* blue-500 */
+
+  /* ---- Neutrals ---------------------------------------------------------
+   * Slate, never gray. The app is ~2,000 slate utilities and zero gray ones;
+   * mixing the two families reads as a colour bug on a white card. */
+  --slate-50:  #f8fafc;   /* page background, table zebra, ghost-button hover */
+  --slate-100: #f1f5f9;   /* table header fill, muted chip */
+  --slate-200: #e2e8f0;   /* THE border colour */
+  --slate-300: #cbd5e1;   /* input border, toggle track (off) */
+  --slate-400: #94a3b8;   /* tertiary text, placeholder, empty-state text */
+  --slate-500: #64748b;   /* secondary text — the most-used colour in the app */
+  --slate-600: #475569;   /* body text in dense contexts */
+  --slate-700: #334155;   /* label text, secondary-button text */
+  --slate-800: #1e293b;   /* headings */
+  --slate-900: #0f172a;   /* highest-emphasis text, sidebar ground */
+  --white:     #ffffff;
+
+  /* ---- Status -----------------------------------------------------------
+   * Always the 50/200/700 triple on white: bg-*-50, border-*-200, text-*-700.
+   * The 100/700 pair (no border) is for badges sitting inside a table cell. */
+  --info-bg:      #eff6ff;  --info-border:    #bfdbfe;  --info-text:    #1d4ed8;
+  --success-bg:   #f0fdf4;  --success-border: #bbf7d0;  --success-text: #15803d;
+  --warning-bg:   #fffbeb;  --warning-border: #fde68a;  --warning-text: #b45309;
+  --danger-bg:    #fef2f2;  --danger-border:  #fecaca;  --danger-text:  #b91c1c;
+  --danger-solid: #dc2626;  --danger-solid-hover: #b91c1c;  /* destructive buttons */
+
+  /* ---- Accents ----------------------------------------------------------
+   * Categorical only — a question type, a difficulty band. Never decorative,
+   * never a second brand colour. Each is a 100/700 pair. */
+  --acc-blue-bg:   #dbeafe;  --acc-blue-text:   #1d4ed8;
+  --acc-amber-bg:  #fef3c7;  --acc-amber-text:  #b45309;
+  --acc-purple-bg: #f3e8ff;  --acc-purple-text: #7e22ce;
+  --acc-orange-bg: #ffedd5;  --acc-orange-text: #c2410c;
+  --acc-teal-bg:   #ccfbf1;  --acc-teal-text:   #0f766e;
+  --acc-indigo-bg: #e0e7ff;  --acc-indigo-text: #4338ca;
+  --acc-slate-bg:  #f1f5f9;  --acc-slate-text:  #475569;
+
+  /* Difficulty runs green -> red as difficulty rises, whatever the exam's
+     band vocabulary is (3-band easy/medium/hard, or 2-band simple/challenging).
+     Bands are per-exam; nothing may hardcode "three". */
+  --band-low:  #15803d;
+  --band-mid:  #b45309;
+  --band-high: #b91c1c;
+
+  /* ---- Type -------------------------------------------------------------
+   * Inter, one family, no serif anywhere. The scale is deliberately SHORT:
+   * 14px and 12px are 92% of all text in the product. */
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --text-xs:   0.75rem;   /* 12px — metadata, badges, table captions */
+  --text-sm:   0.875rem;  /* 14px — THE default. Body, buttons, inputs, cells */
+  --text-base: 1rem;      /* 16px — modal titles on desktop; mobile input floor */
+  --text-lg:   1.125rem;  /* 18px — section headings, modal title */
+  --text-2xl:  1.5rem;    /* 24px — page title. The largest thing on any screen */
+  --text-3xl:  1.875rem;  /* 30px — a stat card's number, and nothing else */
+
+  --weight-normal:   400;
+  --weight-medium:   500;  /* labels, buttons, nav — the default emphasis */
+  --weight-semibold: 600;  /* section headings, table headers, modal titles */
+  --weight-bold:     700;  /* page titles and stat values only */
+
+  --leading-tight:  1.25;
+  --leading-normal: 1.5;
+
+  /* ---- Radius -----------------------------------------------------------
+   * Four steps, each with a job. Nothing is square except a full-bleed
+   * mobile sheet. */
+  --radius-md:   0.375rem;  /* 6px  — tight inline controls */
+  --radius-lg:   0.5rem;    /* 8px  — DEFAULT: buttons, inputs, nav items */
+  --radius-xl:   0.75rem;   /* 12px — cards, panels, table frames */
+  --radius-2xl:  1rem;      /* 16px — modal panels only */
+  --radius-full: 9999px;    /* pills, avatars, toggles, progress tracks */
+
+  /* ---- Elevation --------------------------------------------------------
+   * Shadow is scarce on purpose: a 1px slate-200 border does the separating.
+   * Shadow means "this floats above the page", not "this is a box". */
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  --shadow-xl: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
+
+  /* ---- Spacing ----------------------------------------------------------
+   * 4px base. Real usage clusters hard on 8 and 12 for gaps. */
+  --space-1: 0.25rem;  --space-1-5: 0.375rem;  --space-2: 0.5rem;
+  --space-3: 0.75rem;  --space-4: 1rem;        --space-5: 1.25rem;
+  --space-6: 1.5rem;   --space-8: 2rem;        --space-12: 3rem;
+
+  /* ---- Layout -----------------------------------------------------------
+   * One shell for the whole product: a fixed 256px rail on the left from md
+   * up, a scrolling main beside it. Page padding is 16px on a phone, 32px
+   * from md. There is no max-width on content — the tables need the room. */
+  --sidebar-width: 16rem;   /* 256px */
+  --page-pad-mobile: 1rem;
+  --page-pad-desktop: 2rem;
+  --topbar-height: 52px;    /* mobile only */
+  --bp-md: 768px;           /* the ONE breakpoint that matters */
+  --bp-sm: 640px;
+  --bp-lg: 1024px;
+
+  --transition: 150ms ease;
+}
