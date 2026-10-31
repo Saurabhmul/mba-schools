@@ -181,6 +181,27 @@ class Case(db.Model):
     # yet assigned, so nothing is deleted before a teacher has used it.
     retention_until = db.Column(db.DateTime, nullable=True)
 
+    # --- what extraction produced -------------------------------------
+    extracted_at = db.Column(db.DateTime, nullable=True)
+    # Why a parse failed, in words a teacher can act on. Shown on the review
+    # screen rather than hidden in a log: a password-protected PDF and a model
+    # outage need different responses from them.
+    extraction_error = db.Column(db.Text, nullable=True)
+    # A one-paragraph summary and a topic list, written by the structuring
+    # pass. Phase 3's input validator needs both -- it decides whether a
+    # message belongs in this lab at all, and it cannot be given the whole
+    # case to do it.
+    summary = db.Column(db.Text, nullable=True)
+    topics = db.Column(db.Text, nullable=True)
+    # True when the teacher has reviewed the parse. Nothing becomes an
+    # assignment before this: "parsing is an aid; the teacher is the authority".
+    reviewed_at = db.Column(db.DateTime, nullable=True)
+    reviewed_by_user_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id", ondelete="SET NULL", name="fk_cases_reviewed_by"),
+        nullable=True,
+    )
+
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -1359,4 +1380,54 @@ class LoginAttempt(db.Model):
 
     __table_args__ = (
         db.Index("ix_login_attempts_scope_key_created", "scope", "key", "created_at"),
+    )
+
+
+
+class LlmUsage(db.Model):
+    """One row per model call. Written in its own short transaction.
+
+    Ported from acharya-ai's ``llm_usage``, including the reason it commits
+    separately: a metrics failure must never roll back the work it was
+    measuring. A failed parse that also failed to record its own cost is two
+    problems; a successful parse whose cost went unrecorded is one.
+
+    **Cost is not stored.** acharya-ai carries a price table and computes a
+    figure per call, which it needs because it buys millions of tokens for its
+    question bank. Here the tokens are the durable fact and prices change; a
+    stored number would quietly become wrong. Phase 5's per-tenant ceiling
+    works on tokens.
+    """
+
+    __tablename__ = "llm_usage"
+
+    id = db.Column(db.BigInteger, primary_key=True)
+    tenant_id = db.Column(db.Integer, db.ForeignKey("tenants.id", ondelete="SET NULL"), nullable=True)
+
+    task = db.Column(db.String(60), nullable=False)
+    provider = db.Column(db.String(40), nullable=False)
+    model = db.Column(db.String(80), nullable=False)
+
+    input_tokens = db.Column(db.Integer, nullable=False, default=0)
+    output_tokens = db.Column(db.Integer, nullable=False, default=0)
+    attempts = db.Column(db.Integer, nullable=False, default=1)
+    used_fallback = db.Column(db.Boolean, nullable=False, default=False)
+    latency_ms = db.Column(db.Integer, nullable=True)
+
+    status = db.Column(db.String(20), nullable=False, default="ok")
+    error = db.Column(db.Text, nullable=True)
+
+    # What the call was about, loosely: a case, a session, an evaluation.
+    target_type = db.Column(db.String(40), nullable=True)
+    target_id = db.Column(db.String(60), nullable=True)
+
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        db.CheckConstraint("status IN ('ok','failed')", name="ck_llm_usage_status"),
+        db.CheckConstraint("input_tokens >= 0 AND output_tokens >= 0",
+                           name="ck_llm_usage_tokens_nonneg"),
+        # The per-tenant spend query: tokens for one school over a window.
+        db.Index("ix_llm_usage_tenant_created", "tenant_id", "created_at"),
+        db.Index("ix_llm_usage_task_created", "task", "created_at"),
     )
