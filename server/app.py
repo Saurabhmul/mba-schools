@@ -153,6 +153,10 @@ def create_app() -> Flask:
     from server.auth.routes import auth_bp
     app.register_blueprint(auth_bp)
 
+    # Case upload, the parse review and the question editor.
+    from server.cases.routes import cases_bp
+    app.register_blueprint(cases_bp)
+
     # Faculty case labs and the console's reads. faculty_required throughout.
     from server.labs.routes import labs_bp
     app.register_blueprint(labs_bp)
@@ -187,11 +191,14 @@ def create_app() -> Flask:
             case_key_fingerprint=key_fingerprint,
             data_region=config.data_region(),
             storage_configured=config.storage_configured(),
+            # Which backend this process is actually holding. A deployment
+            # quietly running on the development driver is worth seeing.
+            local_storage=not config.storage_configured(),
         )
 
     # Importing a handler module is what registers it. Retention is the only one
     # in Phase 1A; extraction, vision and evaluation join it in Phases 2 and 4.
-    from server.cases import retention  # noqa: F401
+    from server.cases import ingest, retention  # noqa: F401
 
     logger.info("app created", case_key_fingerprint=key_fingerprint,
                 data_region=config.data_region(), cors_origins=len(origins))

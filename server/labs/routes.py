@@ -11,7 +11,7 @@ another university's case id would confirm that the case exists.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
@@ -19,6 +19,7 @@ from sqlalchemy import func
 from server.audit import audit
 from server.auth.guards import faculty_required, requires_permission
 from server.auth.session import current_user
+from server.guardrails import RailConfig, experience_lines
 from server.models import (
     Assignment,
     AssignmentQuestion,
@@ -191,6 +192,117 @@ def get_case(case_id: int):
         questions=[q.to_dict() for q in case.questions],
         exhibits=[e.to_dict() for e in exhibits],
     )
+
+
+@labs_bp.post("/guardrail-preview")
+@faculty_required
+@requires_permission("guardrail:view")
+def guardrail_preview():
+    """"What your students will experience", compiled from the config.
+
+    **Compiled here rather than written in the frontend**, and that is the
+    whole point of the endpoint. The modules document's rule is that the
+    instructions the copilot is given and everything the teacher is told come
+    from the same object by the same function -- "if they ever drift apart, the
+    system is lying about its own guardrails".
+
+    Phase 1B generated this panel in JavaScript, which was a second
+    implementation of the same logic in a second language. This replaces it.
+    Nothing here touches the database.
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        cfg = RailConfig.from_dict(body)
+    except (ValueError, TypeError) as exc:
+        return jsonify(error="invalid_config", message=str(exc)), 400
+    return jsonify(lines=experience_lines(cfg), config=cfg.to_dict())
+
+
+@labs_bp.post("/<int:assignment_id>/publish")
+@faculty_required
+@requires_permission("assignment:publish")
+def publish_lab(assignment_id: int):
+    """Open a lab to its cohort.
+
+    Everything a published lab needs is checked here rather than left to the
+    database constraint, so the teacher is told which part is missing instead
+    of meeting an integrity error.
+
+    The case must be **confirmed**, not merely parsed: nothing becomes an
+    assignment until a person has reviewed what the AI understood.
+    """
+    assignment = load_tenant_scoped(Assignment, assignment_id)
+    if assignment is None:
+        return jsonify(error="not_found"), 404
+
+    body = request.get_json(silent=True) or {}
+    opens_at = _parse_instant(body.get("opens_at"))
+    closes_at = _parse_instant(body.get("closes_at"))
+    limit = body.get("time_limit_minutes")
+    cohort_id = body.get("cohort_id") or assignment.cohort_id
+
+    missing = []
+    if not cohort_id:
+        missing.append("a cohort to assign it to")
+    if not opens_at or not closes_at:
+        missing.append("a window")
+    if not assignment.questions:
+        missing.append("a question")
+    if missing:
+        return jsonify(error="incomplete",
+                       message="This lab still needs " + ", and ".join(missing) + "."), 400
+    if closes_at <= opens_at:
+        return jsonify(error="invalid_window",
+                       message="The lab has to close after it opens."), 400
+
+    case = assignment.case
+    if case.status != "confirmed":
+        return jsonify(
+            error="case_not_confirmed",
+            message="Review the parse first. Nothing becomes a lab until you have confirmed "
+                    "what the AI understood of the case.",
+        ), 409
+
+    cohort = load_tenant_scoped(Cohort, cohort_id)
+    if cohort is None:
+        return jsonify(error="not_found", message="That cohort does not exist."), 404
+
+    assignment.cohort_id = cohort.id
+    assignment.opens_at = opens_at
+    assignment.closes_at = closes_at
+    # Null means no limit, which is the default until faculty say otherwise.
+    assignment.time_limit_minutes = int(limit) if limit else None
+    assignment.status = "published"
+    assignment.published_at = utcnow()
+
+    # The case's retention date is now derived from the window that actually
+    # exists, replacing the provisional one set at upload. This is the pairing
+    # the brief specifies: the tenant's policy and the assignment window.
+    case.retention_until = closes_at + timedelta(days=30 * assignment.retention_months)
+
+    audit("assignment.publish", target_type="assignment", target_id=assignment.id,
+          meta={"cohort_id": cohort.id, "time_limit_minutes": assignment.time_limit_minutes,
+                "retention_until": case.retention_until.isoformat() + "Z"})
+    db.session.commit()
+    return jsonify(lab=_lab_row(assignment, _session_counts([assignment.id]), utcnow()))
+
+
+def _parse_instant(raw):
+    """An inbound instant must carry enough to be unambiguous.
+
+    Accepts ISO 8601 with or without a Z. Stored naive-UTC, which is the
+    convention everywhere here.
+    """
+    if not raw:
+        return None
+    text = str(raw).strip().replace("Z", "+00:00")
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(UTC).replace(tzinfo=None)
+    return value
 
 
 @labs_bp.post("/guardrail-configs")
