@@ -1,0 +1,5 @@
+# Installed only into the local dev image (see Dockerfile), never into a
+# production build.
+-r requirements.txt
+pytest==8.4.2
+ruff==0.14.2

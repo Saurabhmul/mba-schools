@@ -1,0 +1,17 @@
+# line-length 320 matches acharya-ai deliberately: ported code must not need
+# reflowing, and a wrapped SQLAlchemy column definition is harder to read than a
+# long one. Do not "fix" this to 88 or 120.
+line-length = 320
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = [
+    "E501",  # line length is governed by the formatter, not the linter
+    "B008",  # function call in a default argument -- Flask/SQLAlchemy idiom
+]
+
+[lint.per-file-ignores]
+# Alembic generates env.py, script.py.mako and every revision. Leave them as
+# the tool writes them, so a regenerated file is not a diff.
+"migrations/*" = ["E", "W", "I", "UP"]
+"migrations/versions/*" = ["E", "W", "I", "UP"]

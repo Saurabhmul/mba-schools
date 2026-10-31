@@ -1,0 +1,78 @@
+# The backend and the database run only through Compose. Ports are deliberately
+# NOT acharya-ai's (5435 / 5000), so both stacks can run side by side on one
+# machine while this product is built against the other as a reference.
+services:
+  postgres:
+    # Plain postgres:16. acharya-ai uses the pgvector image because its vendor
+    # pipeline does semantic dedup; nothing here needs the extension.
+    image: postgres:16
+    container_name: mba_lab_postgres
+    environment:
+      POSTGRES_DB: mba_lab
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5436:5432"
+    volumes:
+      - mba_lab_pg_data:/var/lib/postgresql/data
+      # Creates mba_lab_test on first init. See the file for why.
+      - ./ops/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mba_lab"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        DEV_DEPS: "true"
+    container_name: mba_lab_backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: 5000
+      FLASK_APP: main.py
+      FLASK_DEBUG: "true"
+      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/mba_lab"
+      # The test suite uses its own database, so a running worker in this
+      # container cannot collide with a test's teardown.
+      TEST_DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/mba_lab_test"
+
+      # Hard-required. The app refuses to boot without either.
+      SESSION_SECRET: "local-dev-secret-not-for-production"
+      # Fernet master key for the case-file envelope. Hard-required here, unlike
+      # acharya-ai's optional STUDENT_CREDENTIAL_KEY, because a licensed case
+      # must never be storable in plaintext because a key was missing.
+      # See docs/engineering/port-ledger.md section 1a.
+      CASE_ENCRYPTION_KEY: "pwGA4qhuxr72Xs4YKk2nJeqZZo6VYEUgVTsCrDCfGCk="
+
+      # The ONLY source of the CORS allowlist. Nothing is appended implicitly and
+      # it is never "*", so dev origins have to be named. Both spellings, because
+      # the browser treats them as distinct origins.
+      FRONTEND_URL: "http://localhost:5273,http://127.0.0.1:5273"
+
+      # Object storage. Absent, the storage layer reports itself unconfigured and
+      # uploads are refused -- it never silently writes somewhere else.
+      R2_ACCOUNT_ID: "${R2_ACCOUNT_ID:-}"
+      R2_ACCESS_KEY_ID: "${R2_ACCESS_KEY_ID:-}"
+      R2_SECRET_ACCESS_KEY: "${R2_SECRET_ACCESS_KEY:-}"
+      R2_BUCKET_NAME: "${R2_BUCKET_NAME:-}"
+      R2_OBJECT_PREFIX: "${R2_OBJECT_PREFIX:-}"
+
+      # The model gateway. Nothing in Phase 1A calls a model.
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+
+      # Job workers. One pool per concern -- never one shared pool.
+      JOB_WORKER_ENABLED: "true"
+    ports:
+      - "5001:5000"
+    volumes:
+      - .:/app
+    command: python main.py
+
+volumes:
+  mba_lab_pg_data:

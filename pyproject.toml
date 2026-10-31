@@ -1,0 +1,20 @@
+[project]
+name = "mba-lab"
+version = "0.1.0"
+description = "Teevrix MBA Lab — a teacher-orchestrated AI case-discussion lab for master's programmes"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# pytest puts the test file's directory on sys.path, not the repo root, so
+# `import server` would fail without this.
+pythonpath = ["."]
+# -p no:cacheprovider: the container runs as root against a bind mount, so a
+# .pytest_cache written from inside would land root-owned in the working tree.
+# --strict-markers: a typo'd marker is an error, not a silently-skipped test.
+addopts = "-q --strict-markers -p no:cacheprovider"
+markers = [
+    "requires_db: needs a live Postgres via DATABASE_URL and WRITES to it. Never point it at production. Applied automatically by tests/conftest.py from the test's fixture closure. Deselect with -m 'not requires_db'.",
+    "requires_network: calls a paid or external service (a model provider, object storage). Never runs in CI; run by hand with -m requires_network.",
+    "redteam: the adversarial guardrail suite (Phase 3). Costs money, runs against a real model. Its two numbers are a release gate -- see docs/engineering/guardrail-spike.md.",
+]

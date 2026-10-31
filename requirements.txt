@@ -1,0 +1,46 @@
+# Versions are pinned to match acharya-ai wherever the two overlap, so ported
+# code behaves identically here. Deviating from one of these is a decision, not
+# a convenience -- see docs/engineering/port-ledger.md.
+
+# Web
+Flask==3.1.2
+flask-cors==6.0.2
+Flask-Migrate==4.1.0
+Flask-SQLAlchemy==3.1.1
+SQLAlchemy==2.0.46
+Werkzeug==3.1.5
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+click==8.3.1
+blinker==1.9.0
+python-dotenv==1.1.1
+
+# Serving. waitress is the entrypoint (main.py) and is the ONLY thing allowed to
+# translate forwarded headers -- see main.py:PROXY_TRUST_SETTINGS.
+waitress==3.0.2
+
+# Database
+psycopg2-binary==2.9.11
+
+# Crypto. Fernet, for the case-file envelope -- server/crypto/.
+cryptography==46.0.4
+
+# Object storage (Cloudflare R2 over the S3 API)
+boto3==1.40.47
+
+# The model gateway. One provider in v1.
+google-genai==1.62.0
+
+# Case ingestion (Phase 2). Here from the start so the image is stable.
+PyMuPDF==1.26.7
+python-docx==1.2.0
+
+# Structured LLM output + retries
+pydantic==2.12.5
+tenacity==9.1.4
+
+# Exports (Phase 4)
+openpyxl==3.1.5
+
+requests==2.32.5
