@@ -1,6 +1,6 @@
 # MBA Lab — Progress
 
-Current phase: **1A — complete, awaiting review**
+Current phase: **1B — complete, awaiting review**
 
 How a fresh session gets oriented: read `docs/MBAschools/MBA Lab Build Brief (1).md`, then
 `docs/MBAschools/mba-lab-modules-and-prompts (1).md`, then the design file at
@@ -188,3 +188,81 @@ side by side while this one is built against the other as a reference.
 - Whether the Render service runs one process or several is still unanswered (it is
   dashboard-managed there, so unreadable). `SKIP LOCKED` makes us correct either way, which is
   why it was chosen.
+
+## Phase 1B — complete 2026-11-01
+
+The shell and every screen, against the real data model, with no intelligence
+anywhere. No model is called on any path.
+
+**Decisions taken before building.**
+
+| Decision | Answer |
+|---|---|
+| The 8 screens the design file omits | **I design them** in the established tokens, flagged below as mine rather than designed, so they can be replaced |
+| Student accounts | **University email + faculty-issued password.** There is no mailer anywhere in this product, so a credential is handed to a person, not sent |
+
+**What runs.** 24 tables across 3 migrations. 22 API routes. 16 screens. Faculty
+and student shells chosen by role behind one login.
+
+| Verified | Evidence |
+|---|---|
+| Migrations | All three apply from an empty database; down to base and back twice; both deferred foreign keys now named, with `SET NULL` and `RESTRICT` as intended |
+| Tests | **77 passing.** Includes the role-separation suite and cross-tenant route isolation |
+| Lint | `ruff` and `eslint` clean; all four frontend guards pass |
+| Role separation | Every faculty route refuses a student (403) and a signed-out visitor (401); both student routes refuse faculty |
+| Tenant isolation | Another school's case, lab, report, cohort report and student credential all return **404, never 403** — "not yours" is indistinguishable from "does not exist" |
+| Auth | Identical refusal for wrong password and unknown email; throttle fires on the 6th attempt; faculty hold 20 permissions, a student holds exactly `session:own` |
+| Click-through | Every screen walked in Chrome as both roles. No console errors |
+
+**Screens that are mine, not the design's.** Login · student My Assignments ·
+student Settings · faculty Dashboard · cohort-report empty state · the
+narrow-screen lab. Each is built from the design file's own tokens and, where
+one existed, acharya-ai's equivalent pattern.
+
+**Three product rules enforced in code, not left to the UI.**
+
+1. **The cohort view will not be fabricated.** Below five evaluated sessions the
+   aggregate is not computed at all and the response says why. The seeded
+   cohort has one, and the API returns `sufficient: false` with the count.
+2. **The critical-thinking score cannot read as a grade.** No field named
+   `mark`, `grade`, `total` or `percent` exists in any response; `formative:
+   true` is in the payload, not only on the screen. A dimension that could not
+   be assessed is **null**, and the report says "Not assessable" rather than
+   showing a zero.
+3. **A student's transcript carries no metadata.** `Turn.to_dict` returns five
+   keys; the rails that shaped a reply, the validator verdicts and the
+   teacher-facing note are on `to_teacher_dict` only.
+
+**Four bugs found in my own work.**
+
+- **JSONB `None` was stored as the JSON literal `null`, not SQL NULL.**
+  SQLAlchemy's default. It meant `ck_turns_student_has_no_meta` refused a
+  perfectly good student turn — the constraint was right and the column was
+  wrong. Fixed with `none_as_null=True` on every JSONB column; no DDL change.
+- **The two deferred foreign keys were created unnamed**, so `downgrade` could
+  not drop them at all: Alembic compiles an unnamed constraint to `DROP
+  CONSTRAINT` with no name. Both are named now.
+- **`App.jsx` had a broken `useAuthShell`** using CommonJS `require` inside an
+  ESM module. Replaced with `useAuth()`.
+- **`useApi` set `loading` synchronously inside an effect**, which cascades a
+  render and which React's own lint rejects. `loading` is now derived from
+  whether the held result matches the requested key.
+
+**Could not verify.** The narrow-screen lab layout. The browser tool's window
+resize did not reach the rendered viewport — every capture came back at the same
+width — so the `lg` breakpoint was never exercised. The markup is there and the
+tabs are wired; **it needs one manual check at phone width before Phase 3**.
+
+**Carried to Phase 2.**
+
+- `interaction_mode` has a CHECK permitting only `text`. Widening that single
+  predicate is the whole migration when voice ships.
+- The console's case step chooses from cases already in the tenant. Upload,
+  licence confirmation, parsing, the vision pass and the question editor are
+  Phase 2 — and the question editor is the *primary* path, because most
+  licensed cases keep their questions in the teaching note.
+- The prompt compiler must be built against the two Phase 0b decisions: the H2
+  judging addendum, and challenge-by-question-only. Both are recorded above and
+  measured in `docs/engineering/guardrail-spike.md`.
+- `AssignmentQuestion` holds a list while the API enforces exactly one. The
+  design's multi-select then needs no migration.
