@@ -1,0 +1,25 @@
+# Local-only working docs — never push these. The source briefs, the design
+# file and the sample case are licensed or confidential material.
+docs/*
+# ...except the engineering record, which a fresh session needs and
+# MBA_LAB_PROGRESS.md links to.
+!docs/engineering/
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets
+.env
+.env.local
+
+# Node / frontend build
+node_modules/
+frontend/dist/

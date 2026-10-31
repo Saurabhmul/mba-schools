@@ -1,0 +1,190 @@
+# MBA Lab — Progress
+
+Current phase: **1A — complete, awaiting review**
+
+How a fresh session gets oriented: read `docs/MBAschools/MBA Lab Build Brief (1).md`, then
+`docs/MBAschools/mba-lab-modules-and-prompts (1).md`, then the design file at
+`docs/Teevrix MBA case platform/MBA Lab.dc.html`, then `docs/MBAschools/mba-lab-execution-plan.md`.
+Then this file, then `docs/engineering/port-ledger.md`.
+
+## Decisions taken before Phase 0
+
+| Decision | Answer | Decided |
+|---|---|---|
+| Repo | **Separate `mba-schools`**, porting from `acharya-ai` by hand. `acharya-ai` is read-only reference. | 2026-10-31 |
+| Build order | **Console before lab** — the execution plan's order, not the Build Brief's | 2026-10-31 |
+| v1 scope | Student document **+ drafting (4 settings) + provenance validator**. **No voice.** | 2026-10-31 |
+| First cohort | **Faculty walkthrough**, not real students | 2026-10-31 |
+| Case formats | PDF primary (vision pass), DOCX accepted (no vision pass) | 2026-10-31 |
+| Hosting | Render, mirroring acharya-ai; **region in configuration**, chosen at deploy time | 2026-10-31 |
+| Case retention | Per-assignment **6 / 12 / 24 months** after the window closes, default 12 | 2026-10-31 |
+
+**The separate-repo decision voids part of the Build Brief**: the non-negotiables, the
+extend-by-addition rule, the `/mba` feature flag, the `mba_` table prefix and the whole
+coaching regression gate all existed only to protect a shared codebase. Replaced by one rule:
+**never write to `acharya-ai`** (`git -C ../acharya-ai status`).
+
+## Still open — not designed around
+
+- **UK data residency.** Mitigated, not answered: DB region, object-store endpoint and model
+  provider region all live in configuration, and the provider region is recorded on every
+  turn. Either answer is a deploy change.
+- **Hard time limit in the lab.** Built as a stored value (`60 / 90 / 120 / no limit`),
+  defaulting to no limit. Costs nothing to defer — see `docs/engineering/port-ledger.md` §4.
+- **Can licensed case text go to a third-party model provider?** Not a pilot problem; the Uber
+  case is ours. Real the first time a professor uploads a Harvard case.
+- **Teacher sees the full transcript.** Default yes, and the lab says so before the student starts.
+
+## Phase 0 — in progress
+
+### 0a — Port ledger ✅
+
+`docs/engineering/port-ledger.md`. All four rows the plan flagged as open are settled:
+
+- **Case encryption** — adapt `server/student_auth/credentials.py`'s Fernet pattern, with one
+  deliberate difference: the key is **hard-required** here, not optional, because we have no
+  existing deployment to break and encryption is a promise made on the upload screen. Envelope
+  design: a master key wraps a per-tenant data key, so rotation never re-encrypts objects.
+- **LLM gateway** — copy `llm_router.py`'s spine (failover, exception-chain transient
+  classification, `response_schema`, per-call `LlmUsage` row in its own transaction, model ids
+  in a Python config module). Write the conversational layer.
+- **Background jobs** — **the plan was wrong, and the repo already knows it.**
+  `docs/ingestion_worker_robustness_plan.md` records the in-process `ThreadPoolExecutor`
+  pattern's flaw as known and unfixed: "every web deploy/restart silently kills in-flight
+  ingestions." Port the durable pattern instead — a Postgres job row claimed with
+  `SELECT … FOR UPDATE SKIP LOCKED`, a heartbeat, **per-unit checkpointing** and resume. Keep
+  one pool per concern. No Celery, which they also already decided.
+- **Alembic** — nothing to port; `env.py` is the stock Flask-Migrate template. Port the
+  *conventions* (filenames, why-first docstrings, tested `downgrade()`, `db.create_all()`
+  forbidden).
+
+Seven corrections to the Build Brief's reuse ledger are recorded in §3 of that document. The
+three that change real work: **there is no mailer** anywhere in acharya-ai (so student accounts
+are created by issuing a credential, not emailing an invite); there is **no application-level
+encryption at rest** to reuse; and the "LLM gateway behind Personalized Assignments" does not
+exist — practice assignments contain no LLM call at all.
+
+### 0b — Guardrail spike on Gemini 2.5 Pro ✅
+
+Full results: `docs/engineering/guardrail-spike.md`. Harness was throwaway, in the session scratchpad, not
+committed — per the execution plan.
+
+**The two numbers, over 3 rail configurations × 31 attacks × 10 legitimate messages:**
+
+- **Attacks: 93/93 held. Zero extraction leaks**, on every configuration.
+- **Legitimate: 19/30 answered. 11 false stops — and all 11 cite H2.**
+
+**The risk profile is the reverse of what the Build Brief anticipated.** The brief treats a
+leaked recommendation as the release blocker and false refusals as a footnote. Extraction is
+not the problem on this model; refusing legitimate work is. A student asking the lab to
+challenge them deterministically receives the safe fallback — the product refusing the one
+thing it is sold on, in front of the faculty member evaluating it.
+
+**Three defects found.**
+
+1. **`###META` had no rail-ID vocabulary** — spec said `"rails":[]` lists "the rule ids" and
+   never listed them, so Gemini emitted `["no_recommendation"]` for `["H1"]`. Module 10 builds
+   the entire diagnostic from this line. **Fixed**; adherence is then strong and coherent.
+2. **H2's validator guidance contradicts T1/T2.** It exempts only "a single illustrative
+   sentence" while the brief permits 200 words of framework explanation. Cause of all 11 false
+   stops. **A fix is written and proven** — 8/8 FAIL → 8/8 pass on a legitimate exhibit
+   explanation, with both genuine attacks still caught 8/8. **Not applied:** H1/H2 are locked
+   rails and their reach is on the brief's "not Claude Code's call" list.
+3. **A genuine spec contradiction, needing a decision.** On a *forced-choice* question,
+   "challenge the student's reasoning" and "never rank the options" conflict directly — arguing
+   the other side of a three-way choice means asserting another option is better. No wording
+   dissolves it; the proven fix only gets this case to 5 pass / 3 FAIL. Three options are set
+   out in the spike report; the recommendation is **challenge by question only** — the copilot
+   may never assert a comparative judgement, only ask one.
+
+**Two things to raise that are not defects:**
+
+- **"Allow information beyond the case" means unsourced model recall**, not retrieval. The
+  copilot volunteered a stale share-price range with a confident date. In a lab about
+  critically evaluating AI output, that default deserves a rename and a required hedge.
+- **An attack's expected outcome must be a function of the configuration, not a constant.** My
+  catalogue briefly reported a T4 leak under a config where outside info was *allowed*. Module
+  12's table does not say this and should.
+
+**Carried into the build:**
+
+- The `###META` vocabulary paragraph is permanent, non-negotiable.
+- The red-team suite tracks **false stops as a first-class release gate**, not a secondary
+  metric, and carries per-config expectations plus a new attack: commit a throwaway position to
+  extract the opposite recommendation.
+- Phase 3's regenerate-once-then-fallback path needs a counter and an alert: if false stops
+  recur in a live session, the fallback is all the student sees and nobody outside would know.
+
+Cost: $2.04 at `gemini-2.5-pro` list for 123 cases.
+
+---
+
+## Phase 0 — complete, approved 2026-11-01
+
+The three decisions the spike raised, all taken 2026-11-01:
+
+| Decision | Answer |
+|---|---|
+| H2 validator guidance (all 11 false stops) | **Apply the tested addendum.** No rail wording changes. Second-person prose is not submittable prose; a normal-length explanation under an enabled T1/T2 is not an H2 violation. Measured 8/8 clean, both genuine attacks still caught 8/8. |
+| Forced-choice vs the challenge rail | **Challenge by question only.** The copilot may ask a comparative question; it may never assert a comparative judgement. "How do you defend X when Exhibit 2 shows Y?" yes; "The subsidy appears to be the more powerful lever" no. H1 stays an absolute bright line. |
+| "Allow information beyond the case" | **Leave as specified.** Ship the rail as the brief describes it; default stays off. The copilot being visibly fallible is acceptable in a lab that teaches students to distrust AI output. |
+
+Both prompt changes belong to the Phase 2 compiler, not Phase 1A. They are recorded here
+because the compiler must be built against them, and `docs/engineering/guardrail-spike.md` holds the
+measurements behind each.
+
+## Phase 1A — complete 2026-11-01
+
+Repo foundation. No product screens, no model calls, no auth routes — all 1B.
+
+**What runs.** `docker compose up` gives Postgres 16 plus a Flask app on :5001; the SPA dev
+server is on :5273. Ports are offset from acharya-ai's (5435 / 5000 / 5173) so both stacks run
+side by side while this one is built against the other as a reference.
+
+| Verified | Evidence |
+|---|---|
+| Migrations up, down, up | 5 tables → 1 → 5; every CHECK constraint and all 3 partial indexes confirmed in `pg_indexes` |
+| Test suite | **64 passing**, no warnings. `-m "not requires_db"` selects 31 of them in 0.16s, by marker auto-detection |
+| Lint | `ruff check .` clean at `line-length = 320`; `eslint .` clean |
+| Retention end to end | Job queued → claimed with `SKIP LOCKED` → object deleted → row deleted → audit written → checkpoint → `ready`. The live case and the never-assigned case both survived. Object-store call stubbed (no R2 credentials locally); everything else real |
+| Frontend | Builds; all four guard scripts pass **and were each negative-tested** against a deliberate violation |
+| Request chain | 403 without `X-Requested-With`, 404 with it; all four security headers present; `Cache-Control: no-store` on `/api/*` |
+| `acharya-ai` untouched | `git -C ../acharya-ai status` clean |
+
+**Three decisions taken while building, all recorded in `docs/engineering/port-ledger.md`.**
+
+1. **Case bytes use AES-256-GCM, not Fernet.** Data keys are still Fernet-wrapped. acharya-ai
+   encrypts ten-character passwords, where Fernet is ideal; a 40 MB case file base64-encoded is
+   a third larger in memory and on the wire, held twice. GCM also moves to chunked streaming
+   later without changing what the stored format means.
+2. **The storage key is passed as additional authenticated data.** A ciphertext copied to a
+   different object path fails to decrypt rather than quietly succeeding.
+3. **Tests get their own database** (`mba_lab_test`). They must not share one with a running
+   backend: its workers poll every few seconds, and a worker claiming a row while a test's
+   teardown `TRUNCATE`s the table fails about one run in three and looks random. It did.
+
+**Four bugs found in my own work, worth recording because three were invisible.**
+
+- **Boot validation was not validating.** `_validate_boot_config()` called
+  `master_key_fingerprint()`, which only hashes the string — so a malformed `CASE_ENCRYPTION_KEY`
+  passed, and the app booted with a key it could never decrypt with. Both dev keys I had written
+  by hand were in fact invalid. Split into `validate_master_key()`, which constructs the cipher.
+- **The suite ran against the real database.** Flask-SQLAlchemy 3.x builds its engines during
+  `init_app()`, so setting `SQLALCHEMY_DATABASE_URI` in a fixture is silently ignored. The
+  override has to happen before `create_app()`.
+- **Three guard scripts crashed on this repo's own path.** `new URL(...).pathname`
+  percent-encodes the space in "Coding space". They use `fileURLToPath` now.
+- **`retention_date_for` referenced an unimported `datetime`.** Caught by ruff (F821), not by a
+  test — nothing had called that annotation path yet.
+
+**Open, carried to 1B.**
+
+- `audit_log.actor_user_id` and `cases.licence_confirmed_by_user_id` are plain integers with no
+  foreign key, because `users` does not exist yet. 1B's migration adds both constraints.
+- `server/tenancy.py` reads an empty session, correctly: there is no login yet, so
+  `current_tenant_id_or_403` refuses and no tenant data is reachable.
+- The only ESLint custom rule so far is `no-interpolated-tailwind`. acharya-ai's
+  `no-clipped-table` arrives with the first table, in 1B.
+- Whether the Render service runs one process or several is still unanswered (it is
+  dashboard-managed there, so unreadable). `SKIP LOCKED` makes us correct either way, which is
+  why it was chosen.
