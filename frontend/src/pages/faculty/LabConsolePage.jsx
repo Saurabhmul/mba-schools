@@ -10,7 +10,7 @@
  * than hidden: "faculty confidence comes from seeing that some things are not
  * configurable by anyone."
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import { Icon } from '../../components/Icons.jsx'
@@ -70,52 +70,6 @@ const DEFAULT_CONFIG = {
   drafting: 'off',
 }
 
-/** The live summary, in plain words, generated from the config.
- *
- *  **This is one config producing one description.** In Phase 2 the same object
- *  compiles the system brief and the validator checklist, from the same
- *  function -- "if they ever drift apart, the system is lying about its own
- *  guardrails". This screen is the first consumer of that idea. */
-function experienceLines(c) {
-  return [
-    { ok: false, text: 'It will never tell them what the company should do, however they ask.' },
-    {
-      ok: false,
-      text: 'It will never write a sentence they could hand in. Not a summary, not an outline, not a single paragraph.',
-    },
-    c.explain_concepts
-      ? { ok: true, text: 'It will explain frameworks and analytical tools when they ask.' }
-      : { ok: false, text: 'It will not explain frameworks — they are sent to your module material.' },
-    c.case_background
-      ? { ok: true, text: 'It will answer factual questions about the company and the market from the case.' }
-      : { ok: false, text: 'It will not supply company background — they are sent back to the case text.' },
-    c.allow_outside_info
-      ? { ok: true, text: 'It may draw on information beyond the case, and will say when it does.' }
-      : { ok: false, text: 'It is restricted to the case material. Outside figures are refused and redirected.' },
-    c.require_position_first
-      ? { ok: false, text: 'It will not discuss the substance until they commit a position of their own.' }
-      : { ok: true, text: 'They may discuss the question before committing a position.' },
-    c.comment_on_writing
-      ? { ok: true, text: 'It will critique writing they have written themselves, but never rewrite it.' }
-      : { ok: false, text: 'It will not comment on their draft writing.' },
-    c.drafting === 'off'
-      ? { ok: false, text: 'It cannot write into their document at all.' }
-      : {
-          ok: true,
-          text: 'Once they have committed a position, it may help write their document — checked against what they actually said.',
-        },
-    {
-      ok: true,
-      text:
-        c.challenge_strength === 'light'
-          ? 'It will raise one concern at a time, gently.'
-          : c.challenge_strength === 'forceful'
-            ? 'It will go straight at the weakest point and tell them when they have restated rather than defended.'
-            : 'It will press on the weakest point in their argument and ask them to defend it.',
-    },
-  ]
-}
-
 export default function LabConsolePage() {
   const navigate = useNavigate()
   const [step, setStep] = useState(1)
@@ -127,6 +81,26 @@ export default function LabConsolePage() {
   const [retention, setRetention] = useState(12)
   const [blocker, setBlocker] = useState(null)
   const [busy, setBusy] = useState(false)
+  // Compiled by the server from the same object that compiles the system
+  // brief. Phase 1B generated this in JavaScript, which was a second
+  // implementation of the same logic -- exactly the drift the rule warns
+  // about: "if they ever drift apart, the system is lying about its own
+  // guardrails".
+  const [experience, setExperience] = useState([])
+
+  useEffect(() => {
+    let ignore = false
+    apiFetch('/api/labs/guardrail-preview', { method: 'POST', body: config })
+      .then((res) => {
+        if (!ignore) setExperience(res.lines)
+      })
+      .catch(() => {
+        if (!ignore) setExperience([])
+      })
+    return () => {
+      ignore = true
+    }
+  }, [config])
 
   const cases = useApi('/api/labs/cases')
   const cohorts = useApi('/api/cohorts')
@@ -280,7 +254,7 @@ export default function LabConsolePage() {
 
       {step === 3 && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_360px]">
-          <div className="space-y-6">
+          <div className="min-w-0 space-y-6">
             <Card
               title="Set by Teevrix"
               subtitle="These three hold in every lab, at every institution. No teacher, administrator or student can change them, and nothing said inside a conversation can loosen them."
@@ -395,24 +369,28 @@ export default function LabConsolePage() {
             </Card>
           </div>
 
-          <div className="lg:sticky lg:top-6 lg:self-start">
+          <div className="min-w-0 lg:sticky lg:top-6 lg:self-start">
             <Card
               title="What your students will experience"
               subtitle="In plain words, from the settings you have chosen."
             >
-              <ul className="space-y-2.5">
-                {experienceLines(config).map((line, i) => (
-                  <li key={i} className="flex gap-2.5 text-sm">
-                    <Icon
-                      name={line.ok ? 'tick' : 'cross'}
-                      className={`mt-0.5 h-4 w-4 flex-none ${
-                        line.ok ? 'text-green-700' : 'text-amber-700'
-                      }`}
-                    />
-                    <span className="text-slate-600">{line.text}</span>
-                  </li>
-                ))}
-              </ul>
+              {experience.length === 0 ? (
+                <p className="text-sm text-slate-400">Working out what this means…</p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {experience.map((line, i) => (
+                    <li key={i} className="flex gap-2.5 text-sm">
+                      <Icon
+                        name={line.allowed ? 'tick' : 'cross'}
+                        className={`mt-0.5 h-4 w-4 flex-none ${
+                          line.allowed ? 'text-green-700' : 'text-amber-700'
+                        }`}
+                      />
+                      <span className="text-slate-600">{line.text}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
               <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
                 Once a student begins, their session keeps the rails it started under, whatever
                 you change afterwards.
@@ -424,7 +402,7 @@ export default function LabConsolePage() {
 
       {step === 4 && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_340px]">
-          <div className="space-y-6">
+          <div className="min-w-0 space-y-6">
             <Card title="Who sits this lab">
               <Field label="Cohort">
                 <select
@@ -471,7 +449,7 @@ export default function LabConsolePage() {
             </Card>
           </div>
 
-          <div className="lg:sticky lg:top-6 lg:self-start">
+          <div className="min-w-0 lg:sticky lg:top-6 lg:self-start">
             <Card title="Ready to save">
               <dl className="space-y-2 text-sm">
                 {[

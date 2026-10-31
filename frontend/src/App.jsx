@@ -20,6 +20,9 @@ import { EMPTY_AUTH, isFaculty, isStudent, normalizeAuth } from './lib/auth.js'
 import { apiFetch } from './lib/api.js'
 import { buildFacultyNav, buildStudentNav } from './lib/nav.js'
 import LoginPage from './pages/LoginPage.jsx'
+import CaseReviewPage from './pages/faculty/CaseReviewPage.jsx'
+import CaseUploadPage from './pages/faculty/CaseUploadPage.jsx'
+import CasesPage from './pages/faculty/CasesPage.jsx'
 import CohortsPage from './pages/faculty/CohortsPage.jsx'
 import DashboardPage from './pages/faculty/DashboardPage.jsx'
 import EvaluationsPage from './pages/faculty/EvaluationsPage.jsx'
@@ -154,6 +157,9 @@ export default function App() {
           <Shell nav={buildFacultyNav(auth.permissions)}>
             <Routes>
               <Route path="/" element={<DashboardPage />} />
+              <Route path="/cases" element={<CasesPage />} />
+              <Route path="/cases/new" element={<CaseUploadPage />} />
+              <Route path="/cases/:caseId" element={<CaseReviewPage />} />
               <Route path="/labs" element={<LabsPage />} />
               <Route path="/labs/new" element={<LabConsolePage />} />
               <Route path="/labs/:assignmentId" element={<LabConsolePage />} />

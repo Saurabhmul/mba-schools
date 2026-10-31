@@ -191,7 +191,7 @@ export default function ReportPage() {
           </Card>
         </div>
 
-        <div className="space-y-6 lg:sticky lg:top-6 lg:self-start">
+        <div className="min-w-0 space-y-6 lg:sticky lg:top-6 lg:self-start">
           <Card
             title="Critical thinking"
             subtitle="Against the fixed rubric. Every score quotes the student’s own words."

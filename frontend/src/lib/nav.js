@@ -23,6 +23,8 @@ export function buildFacultyNav(permissions) {
       icon: 'labs',
       defaultOpen: true,
       children: [
+        can(permissions, 'case:upload') && { path: '/cases/new', label: 'Upload a Case' },
+        can(permissions, 'case:view') && { path: '/cases', label: 'My Cases', end: true },
         can(permissions, 'assignment:manage') && { path: '/labs/new', label: 'Create Case Lab' },
         can(permissions, 'assignment:view') && { path: '/labs', label: 'View My Labs', end: true },
         can(permissions, 'evaluation:view') && { path: '/evaluations', label: 'Evaluations' },
