@@ -1,0 +1,114 @@
+# Deployment.
+#
+# THE REGION IS A DECISION NOBODY HAS MADE YET. UK/EU data residency is still
+# open (see MBA_LAB_PROGRESS.md, "Still open"), so no region is committed here:
+# every service below carries an explicit `region:` line that must be set
+# together, and `DATA_REGION` records the answer so it lands on stored objects
+# and model calls. Changing residency is then this file plus a new database --
+# not a migration, and not a code change.
+#
+# Unlike acharya-ai, the backend service IS described here rather than managed
+# in the dashboard. That repository's own notes record the cost of the other
+# way: its service's start command is not in version control, so nobody can
+# read it, and whether it runs one process or several is an open question that
+# blocked a decision about background jobs.
+
+services:
+  # --- the API ----------------------------------------------------------
+  - type: web
+    name: mba-lab-api
+    runtime: python
+    branch: main
+    # Set deliberately, with the residency answer. frankfurt / oregon / ohio /
+    # singapore / virginia are Render's options; frankfurt is the EU one.
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    preDeployCommand: ./scripts/release.sh
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12"
+      # Hard-required. The app refuses to boot without either.
+      - key: SESSION_SECRET
+        generateValue: true
+      # NOT generateValue: a rotated master key makes every stored case
+      # unreadable. Set once, by hand, and recorded in the password manager.
+      # See docs/engineering/port-ledger.md section 1a.
+      - key: CASE_ENCRYPTION_KEY
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: mba-lab-postgres
+          property: connectionString
+      - key: FRONTEND_URL
+        sync: false
+      - key: DATA_REGION
+        value: eu-frankfurt
+      - key: MODEL_PROVIDER_REGION
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: JOB_WORKER_ENABLED
+        value: "true"
+
+  # --- the SPA ----------------------------------------------------------
+  # A static site, because Render can set response headers on one of those and
+  # not on a service. The API sets its own in server/security_headers.py, and
+  # the two are kept in step by hand.
+  - type: web
+    name: mba-lab-web
+    runtime: static
+    branch: main
+    region: frankfurt
+    rootDir: frontend
+    buildCommand: npm ci && npm run lint && npm run check:api-urls && npm run check:components && npm run check:cors-headers && npm run check:tokens && npm run build
+    staticPublishPath: ./dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      # Render sends HSTS on *.onrender.com but NOT on a custom domain, so
+      # moving to a real domain silently drops it unless it is named here.
+      - path: /*
+        name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      # REPORT-ONLY first, deliberately. A directive that misses a host the app
+      # actually uses does not degrade anything -- it blanks the screen for
+      # every university at once. Flip to Content-Security-Policy, same value,
+      # once the console is clean on a full faculty walkthrough and a student
+      # session. Nothing else about the policy changes.
+      - path: /*
+        name: Content-Security-Policy-Report-Only
+        value: >-
+          default-src 'self';
+          script-src 'self';
+          style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+          font-src 'self' https://fonts.gstatic.com data:;
+          img-src 'self' data: blob:;
+          connect-src 'self' https://mba-lab-api.onrender.com;
+          object-src 'none';
+          base-uri 'self';
+          form-action 'self';
+          frame-ancestors 'none'
+
+databases:
+  - name: mba-lab-postgres
+    databaseName: mba_lab
+    region: frankfurt
+    postgresMajorVersion: "16"

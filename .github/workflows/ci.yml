@@ -1,0 +1,82 @@
+# CI is net-new: acharya-ai has none (no .github/, no workflow file), and its
+# only automation is local Claude Code hooks. It matters more here, because from
+# Phase 3 the red-team suite's two numbers are a release gate and a drop in
+# either is a blocker.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: mba_lab
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mba_lab"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/mba_lab
+      SESSION_SECRET: ci-secret
+      FRONTEND_URL: http://localhost:5173
+      JOB_WORKER_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      # A Fernet key generated per run. Nothing persists between runs, so a
+      # fresh key is correct here -- unlike production, where rotating it makes
+      # every stored case unreadable.
+      - name: Generate a CASE_ENCRYPTION_KEY for this run
+        run: echo "CASE_ENCRYPTION_KEY=$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" >> "$GITHUB_ENV"
+
+      - name: Migrations run up, and back down
+        run: |
+          flask db upgrade
+          flask db downgrade base
+          flask db upgrade
+        env:
+          FLASK_APP: main.py
+
+      - name: Tests without a database
+        run: pytest -m "not requires_db"
+
+      - name: Tests with a database
+        run: pytest -m requires_db
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      # Each of these catches a bug that shipped in acharya-ai and that neither
+      # the compiler nor the bundler sees.
+      - run: npm run check:api-urls
+      - run: npm run check:components
+      - run: npm run check:cors-headers
+      - run: npm run check:tokens
+      - run: npm run build
