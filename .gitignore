@@ -20,6 +20,11 @@ venv/
 .env
 .env.local
 
+# The development storage driver writes here (the repo root is the container's
+# bind mount). It holds ENCRYPTED CASE FILES — licensed third-party material.
+# It must never be committed, whatever it is encrypted with.
+.local-storage/
+
 # Node / frontend build
 node_modules/
 frontend/dist/
