@@ -1,71 +1,175 @@
-import { useEffect, useState } from 'react'
-
-import { apiFetch } from './lib/api.js'
-
-/* Phase 1A is the foundation, not the product. This screen exists to prove the
- * frame works end to end -- the bundle builds, the tokens are applied, and the
- * SPA can reach the API through the dev proxy with the CSRF header attached.
+/* The application: bootstrap, then one of two shells chosen by role.
  *
- * Phase 1B replaces it with the real shells: a faculty rail (Dashboard, Case
- * Labs, My Programme) and a student one (My Assignments, Settings), chosen by
- * role, behind a login. The design file is the reference for both.
+ * **The bootstrap distinguishes a network failure from a refusal.** A 401 means
+ * "not signed in" and shows the login page; a dropped request means "we could
+ * not ask" and retries with a backoff before showing an unreachable screen.
+ * Collapsing the two would sign a student out mid-session the first time their
+ * campus wifi blinked -- which is acharya-ai's reason for the same code.
+ *
+ * Phase 1B has no intelligence anywhere. The student lab below is the real
+ * three-pane layout reading real seeded rows; its interaction layer arrives in
+ * Phase 3. That is a clean seam: layout survives, behaviour is added.
  */
-export default function App() {
-  const [health, setHealth] = useState(null)
-  const [error, setError] = useState(null)
+import { useCallback, useEffect, useState } from 'react'
+import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
 
-  useEffect(() => {
-    apiFetch('/health')
-      .then(setHealth)
-      .catch((err) => setError(err.isNetworkError ? 'The API could not be reached.' : err.message))
-  }, [])
+import Sidebar from './components/Sidebar.jsx'
+import { Spinner, Strip } from './components/ui.jsx'
+import { AuthContext, useAuth } from './context/auth.js'
+import { EMPTY_AUTH, isFaculty, isStudent, normalizeAuth } from './lib/auth.js'
+import { apiFetch } from './lib/api.js'
+import { buildFacultyNav, buildStudentNav } from './lib/nav.js'
+import LoginPage from './pages/LoginPage.jsx'
+import CohortsPage from './pages/faculty/CohortsPage.jsx'
+import DashboardPage from './pages/faculty/DashboardPage.jsx'
+import EvaluationsPage from './pages/faculty/EvaluationsPage.jsx'
+import LabConsolePage from './pages/faculty/LabConsolePage.jsx'
+import LabsPage from './pages/faculty/LabsPage.jsx'
+import ReportPage from './pages/faculty/ReportPage.jsx'
+import StudentsPage from './pages/faculty/StudentsPage.jsx'
+import AssignmentsPage from './pages/student/AssignmentsPage.jsx'
+import SettingsPage from './pages/student/SettingsPage.jsx'
+import StudentLabPage from './pages/student/StudentLabPage.jsx'
+
+const BOOTSTRAP_BACKOFF = [400, 1200, 3000]
+
+function Shell({ nav, children }) {
+  const auth = useAuth()
+  const navigate = useNavigate()
+
+  async function signOut() {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' })
+    } catch {
+      /* Signing out locally regardless: the cookie is the server's to clear,
+         and a failed call must not trap someone in a session. */
+    }
+    // A real navigation, so the heap goes with it rather than lingering with
+    // another user's data in it.
+    window.location.replace('/')
+  }
 
   return (
-    <div className="min-h-screen flex">
-      <aside className="hidden md:flex w-sidebar flex-none bg-sidebar text-white flex-col p-4">
-        <div className="flex items-center gap-3">
-          <div className="h-8 w-8 rounded-lg bg-primary grid place-items-center font-bold">T</div>
-          <div>
-            <div className="text-lg font-bold leading-tight">Teevrix</div>
-            <div className="text-xs text-slate-400">MBA Lab</div>
-          </div>
-        </div>
-      </aside>
-
-      <main className="flex-1 min-w-0 p-4 md:p-8">
-        <h1 className="text-2xl font-bold text-slate-800">MBA Lab</h1>
-        <p className="mt-1 text-sm text-slate-500">
-          Phase 1A — the foundation. No product screens yet.
-        </p>
-
-        <div className="mt-6 max-w-lg rounded-xl border border-slate-200 bg-white">
-          <div className="border-b border-slate-100 px-5 py-4">
-            <h2 className="text-lg font-semibold text-slate-800">API</h2>
-          </div>
-          <div className="px-5 py-4 text-sm">
-            {error && (
-              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-red-700">
-                {error}
-              </div>
-            )}
-            {!error && !health && <span className="text-slate-400">Checking…</span>}
-            {health && (
-              <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
-                <dt className="text-slate-500">Status</dt>
-                <dd className="font-medium text-green-700">{health.status}</dd>
-                <dt className="text-slate-500">Case key</dt>
-                <dd className="tvx-nums text-slate-700">{health.case_key_fingerprint}</dd>
-                <dt className="text-slate-500">Data region</dt>
-                <dd className="text-slate-700">{health.data_region}</dd>
-                <dt className="text-slate-500">Storage</dt>
-                <dd className="text-slate-700">
-                  {health.storage_configured ? 'configured' : 'not configured'}
-                </dd>
-              </dl>
-            )}
-          </div>
-        </div>
+    <div className="flex min-h-screen bg-slate-50">
+      <Sidebar
+        items={nav}
+        tenantName={auth.tenant?.name}
+        user={auth.user}
+        onSignOut={signOut}
+        onNavigate={() => navigate}
+      />
+      <main className="min-w-0 flex-1 md:ml-64">
+        <div className="p-4 md:p-8">{children}</div>
       </main>
     </div>
+  )
+}
+
+export default function App() {
+  const [auth, setAuth] = useState(EMPTY_AUTH)
+  const [phase, setPhase] = useState('loading') // loading | unreachable | ready
+
+  const load = useCallback(async () => {
+    for (let attempt = 0; attempt <= BOOTSTRAP_BACKOFF.length; attempt += 1) {
+      try {
+        const payload = await apiFetch('/api/auth/me')
+        setAuth(normalizeAuth(payload))
+        setPhase('ready')
+        return
+      } catch (err) {
+        if (!err.isNetworkError) {
+          // A refusal. Nobody is signed in, which is a normal state.
+          setAuth(EMPTY_AUTH)
+          setPhase('ready')
+          return
+        }
+        if (attempt === BOOTSTRAP_BACKOFF.length) {
+          setPhase('unreachable')
+          return
+        }
+        await new Promise((r) => setTimeout(r, BOOTSTRAP_BACKOFF[attempt]))
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    // The one legitimate case for this rule's exception: a bootstrap fetch on
+    // mount, whose every state write happens after an await. Restructuring it
+    // to satisfy the lint statically would make the retry/backoff harder to
+    // read without changing what runs.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    load()
+  }, [load])
+
+  if (phase === 'loading') {
+    return (
+      <div className="grid min-h-screen place-items-center bg-slate-50">
+        <Spinner label="Loading the lab…" />
+      </div>
+    )
+  }
+
+  if (phase === 'unreachable') {
+    return (
+      <div className="grid min-h-screen place-items-center bg-slate-50 px-4">
+        <div className="max-w-md">
+          <Strip tone="caution">
+            The server could not be reached. Your work is not lost — this page will work again
+            once the connection returns.
+          </Strip>
+          <button
+            type="button"
+            className="mt-3 text-sm font-medium text-primary hover:text-primary-dark"
+            onClick={() => {
+              setPhase('loading')
+              load()
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (!auth.user) {
+    return <LoginPage onSignedIn={(payload) => setAuth(normalizeAuth(payload))} />
+  }
+
+  const value = { ...auth, refresh: load }
+
+  return (
+    <AuthContext.Provider value={value}>
+      <BrowserRouter>
+        {isStudent(auth) ? (
+          <Shell nav={buildStudentNav()}>
+            <Routes>
+              <Route path="/" element={<AssignmentsPage />} />
+              <Route path="/lab/:sessionId" element={<StudentLabPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Shell>
+        ) : isFaculty(auth) ? (
+          <Shell nav={buildFacultyNav(auth.permissions)}>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/labs" element={<LabsPage />} />
+              <Route path="/labs/new" element={<LabConsolePage />} />
+              <Route path="/labs/:assignmentId" element={<LabConsolePage />} />
+              <Route path="/evaluations" element={<EvaluationsPage />} />
+              <Route path="/reports/:sessionId" element={<ReportPage />} />
+              <Route path="/cohorts" element={<CohortsPage />} />
+              <Route path="/students" element={<StudentsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Shell>
+        ) : (
+          <div className="grid min-h-screen place-items-center px-4">
+            <Strip tone="caution">This account has no access to the lab.</Strip>
+          </div>
+        )}
+      </BrowserRouter>
+    </AuthContext.Provider>
   )
 }
