@@ -1,10 +1,11 @@
-"""Object storage: Cloudflare R2 over the S3 API, via boto3.
+"""Object storage, with two interchangeable backends.
 
 Three rules, each inherited from acharya-ai for a stated reason.
 
-**Absent configuration refuses the operation; it never writes somewhere else.**
-``server/storage/r2.py`` there treats missing config as "the feature reports
-itself unavailable", and nothing silently falls back. Same here.
+**Absent configuration never writes somewhere unexpected.** ``server/storage/r2.py``
+there treats missing config as "the feature reports itself unavailable", and
+nothing silently falls back to a different destination. Here the fallback is
+explicit, local, development-only, and reported on ``/health``.
 
 **Case bytes are encrypted before they leave this process.** Every write goes
 through ``server/crypto``, and the storage key is passed as additional
@@ -12,9 +13,17 @@ authenticated data, so a ciphertext copied to a different path fails to decrypt
 rather than quietly succeeding.
 
 **Files that name people are streamed after a session check, never served from a
-public URL.** There is no ``build_public_url`` here, and that absence is the
-point: a case is licensed third-party material and a transcript names a student.
-Nothing in this module can produce a shareable link.
+public URL.** There is deliberately no ``build_public_url`` in this module: a
+case is licensed third-party material and a page image is a picture of it.
+Nothing here can produce a shareable link.
+
+**The two backends and the one branch.** R2 whenever its four settings are
+present; the local-disk driver otherwise. ``_backend()`` is the only place that
+chooses, and **encryption happens above it**, so which backend is in use can
+never change whether a case is stored encrypted. The local driver exists so the
+project runs without cloud credentials; its cost is that the R2 path is not
+exercised locally, which ``tests/test_storage_r2.py`` covers against a mocked
+client.
 """
 from __future__ import annotations
 
@@ -27,29 +36,23 @@ from botocore.exceptions import ClientError
 from server import config
 from server.crypto import decrypt_case_bytes, encrypt_case_bytes
 from server.logger import get_logger
+from server.storage import local
 
 logger = get_logger("storage")
 
 
 class StorageUnavailable(RuntimeError):
-    """Object storage is not configured, or the provider refused.
+    """Storage refused, or the object is not there.
 
     An operator problem. Callers turn this into a message that tells the teacher
     their upload did not happen, rather than pretending it did.
     """
 
 
-def storage_configured() -> bool:
-    return config.storage_configured()
-
+# ------------------------------------------------------------ the R2 backend
 
 @lru_cache(maxsize=1)
 def _client():
-    if not config.storage_configured():
-        raise StorageUnavailable(
-            "Object storage is not configured: set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, "
-            "R2_SECRET_ACCESS_KEY and R2_BUCKET_NAME. Case uploads are refused until it is."
-        )
     return boto3.client(
         "s3",
         endpoint_url=config.r2_endpoint(),
@@ -65,97 +68,143 @@ def _client():
     )
 
 
-def _bucket() -> str:
-    name = config.r2_bucket_name()
-    if not name:
-        raise StorageUnavailable("R2_BUCKET_NAME is not set.")
-    return name
+class _R2:
+    """The R2 backend, as the same five operations the local driver offers."""
+
+    @staticmethod
+    def put(key: str, blob: bytes, *, content_type: str = "application/octet-stream") -> int:
+        try:
+            _client().put_object(
+                Bucket=config.r2_bucket_name(),
+                Key=key,
+                Body=blob,
+                # What is stored is ciphertext. Saying so stops anything
+                # downstream treating the object as a PDF; the real type is
+                # recorded in the database and echoed in the metadata.
+                ContentType="application/octet-stream",
+                Metadata={
+                    "x-mba-encrypted": "aes256gcm",
+                    "x-mba-original-type": content_type,
+                    "x-mba-data-region": config.data_region(),
+                },
+            )
+        except ClientError as exc:
+            # Deliberately logs neither the key nor any part of the body.
+            logger.error("upload refused by the storage provider", error=str(exc))
+            raise StorageUnavailable("The storage provider refused the upload.") from exc
+        return len(blob)
+
+    @staticmethod
+    def get(key: str) -> bytes:
+        try:
+            return _client().get_object(Bucket=config.r2_bucket_name(), Key=key)["Body"].read()
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code")
+            if code in ("404", "NoSuchKey", "NotFound"):
+                raise FileNotFoundError(key) from exc
+            logger.error("download refused by the storage provider", error=str(exc))
+            raise StorageUnavailable("The storage provider could not return the object.") from exc
+
+    @staticmethod
+    def exists(key: str) -> bool:
+        try:
+            _client().head_object(Bucket=config.r2_bucket_name(), Key=key)
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise StorageUnavailable("The storage provider could not be queried.") from exc
+
+    @staticmethod
+    def delete(key: str) -> None:
+        try:
+            _client().delete_object(Bucket=config.r2_bucket_name(), Key=key)
+        except ClientError as exc:
+            logger.error("delete refused by the storage provider", error=str(exc))
+            raise StorageUnavailable("The storage provider refused the delete.") from exc
+
+    @staticmethod
+    def delete_prefix(prefix: str) -> int:
+        """Paginated, because a tenant with many cases exceeds one listing page."""
+        client, bucket, removed = _client(), config.r2_bucket_name(), 0
+        try:
+            for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+                keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+                for i in range(0, len(keys), 1000):  # the S3 delete_objects limit
+                    batch = keys[i:i + 1000]
+                    client.delete_objects(Bucket=bucket, Delete={"Objects": batch})
+                    removed += len(batch)
+        except ClientError as exc:
+            logger.error("prefix delete refused by the storage provider", error=str(exc))
+            raise StorageUnavailable("The storage provider refused the delete.") from exc
+        return removed
 
 
-# --- case files ----------------------------------------------------------
+# ---------------------------------------------------------------- selection
 
-def upload_case(*, wrapped_dek: str, storage_key: str, plaintext: bytes, content_type: str) -> int:
-    """Encrypt and store one case file. Returns the stored (ciphertext) size.
+def storage_configured() -> bool:
+    """Whether anything can be stored at all.
 
-    The key is bound into the ciphertext as additional authenticated data, so
-    these bytes can only ever be read back from this exact path.
+    True for the local driver too: a developer with no cloud credentials must be
+    able to upload a case and the retention sweep must be able to delete one.
+    What is *not* true is that an unconfigured deployment silently writes
+    somewhere -- see :func:`using_local_storage`, which ``/health`` reports.
+    """
+    return True
+
+
+def using_local_storage() -> bool:
+    return not config.storage_configured()
+
+
+def _backend():
+    """The only place that chooses. R2 when configured, local otherwise."""
+    return local if using_local_storage() else _R2
+
+
+# ---------------------------------------------------------------- operations
+
+def upload_case(*, wrapped_dek: str, storage_key: str, plaintext: bytes,
+                content_type: str = "application/octet-stream") -> int:
+    """Encrypt and store one object. Returns the stored (ciphertext) size.
+
+    Used for case files and rendered page images alike: both are derived from
+    licensed material and neither may sit in a store in the clear.
     """
     blob = encrypt_case_bytes(wrapped_dek, plaintext, aad=storage_key.encode("utf-8"))
-    try:
-        _client().put_object(
-            Bucket=_bucket(),
-            Key=storage_key,
-            Body=blob,
-            # The real type is recorded in the database. What is stored is
-            # ciphertext, and saying so stops anything treating it as a PDF.
-            ContentType="application/octet-stream",
-            Metadata={
-                "x-mba-encrypted": "aes256gcm",
-                "x-mba-original-type": content_type,
-                "x-mba-data-region": config.data_region(),
-            },
-        )
-    except ClientError as exc:
-        # Deliberately does not log the key or any part of the body.
-        logger.error("case upload refused by the storage provider", error=str(exc))
-        raise StorageUnavailable("The storage provider refused the upload.") from exc
-    logger.info("case stored", bytes=len(blob), region=config.data_region())
+    backend = _backend()
+    if backend is _R2:
+        backend.put(storage_key, blob, content_type=content_type)
+    else:
+        backend.put(storage_key, blob)
+    logger.info("object stored", bytes=len(blob), region=config.data_region(),
+                local=using_local_storage())
     return len(blob)
 
 
 def download_case(*, wrapped_dek: str, storage_key: str) -> bytes:
-    """Fetch and decrypt one case file."""
+    """Fetch and decrypt one object."""
     try:
-        obj = _client().get_object(Bucket=_bucket(), Key=storage_key)
-        blob = obj["Body"].read()
-    except ClientError as exc:
-        logger.error("case download refused by the storage provider", error=str(exc))
-        raise StorageUnavailable("The storage provider could not return the object.") from exc
+        blob = _backend().get(storage_key)
+    except FileNotFoundError as exc:
+        raise StorageUnavailable("That object is not in the store.") from exc
     return decrypt_case_bytes(wrapped_dek, blob, aad=storage_key.encode("utf-8"))
 
 
-# --- lifecycle -----------------------------------------------------------
-
 def object_exists(storage_key: str) -> bool:
-    try:
-        _client().head_object(Bucket=_bucket(), Key=storage_key)
-        return True
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
-            return False
-        raise StorageUnavailable("The storage provider could not be queried.") from exc
+    return _backend().exists(storage_key)
 
 
 def delete_object(storage_key: str) -> None:
     """Remove one object.
 
-    S3 delete is idempotent: deleting an absent key succeeds. That is what the
-    retention sweep needs -- a case whose object was already removed must still
-    have its row deleted, rather than failing forever on the same job.
+    **Idempotent in both backends**: deleting an absent key succeeds. The
+    retention sweep depends on that -- a case whose object was already removed
+    must still have its row deleted, rather than failing forever on the same job.
     """
-    try:
-        _client().delete_object(Bucket=_bucket(), Key=storage_key)
-    except ClientError as exc:
-        logger.error("case delete refused by the storage provider", error=str(exc))
-        raise StorageUnavailable("The storage provider refused the delete.") from exc
+    _backend().delete(storage_key)
 
 
 def delete_prefix(prefix: str) -> int:
-    """Remove everything under a prefix. Returns how many objects were removed.
-
-    For removing a tenant's whole namespace. Paginated, because a tenant with
-    many cases will exceed one listing page.
-    """
-    client, bucket, removed = _client(), _bucket(), 0
-    try:
-        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-            keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
-            if not keys:
-                continue
-            for i in range(0, len(keys), 1000):  # the S3 delete_objects limit
-                client.delete_objects(Bucket=bucket, Delete={"Objects": keys[i:i + 1000]})
-                removed += len(keys[i:i + 1000])
-    except ClientError as exc:
-        logger.error("prefix delete refused by the storage provider", error=str(exc))
-        raise StorageUnavailable("The storage provider refused the delete.") from exc
-    return removed
+    """Remove a whole namespace. Returns how many objects went."""
+    return _backend().delete_prefix(prefix)
