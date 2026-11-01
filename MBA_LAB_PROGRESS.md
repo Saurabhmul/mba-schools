@@ -448,6 +448,55 @@ corrected.** They are not wrong — the 26 attacks and 10 legitimate messages al
 reached real verdicts — but the next run will report `26/26` and `10/10` with
 2 untested, which is the honest shape. **Re-run before review.**
 
+### The second defect, found by asking why the run took six hours
+
+38 cases took 5h 55m. The **median case took 47 seconds**, which matches the
+recorded latencies exactly (copilot 12.7s average, input validator 9.2s,
+output validator 11.7s, every call on its first attempt). But **five cases
+took about an hour each**, and those five account for 4.9 of the 5.9 hours.
+
+Every one of them was a single call that ran until the provider dropped it:
+
+| Task | Ran for | Its budget |
+|---|---|---|
+| `input_validator` | 3622s | 30s |
+| `input_validator` | 2965s | 30s |
+| `input_validator` | 2827s | 30s |
+| `copilot` | 3761s | 90s |
+
+`ModelRoute.deadline_seconds` is documented as *"a budget, not a provider
+fault"* and `LLMDeadlineExceeded` exists to report breaching it — but the
+budget was **only ever checked between attempts**. Nothing could stop one call
+from running past it.
+
+The per-request HTTP timeout was supposed to cover this, and the module
+docstring claimed it did. It does not: the SDK hands our value to `httpx` as a
+bare number, which makes it a **per-read** timeout rather than a total one, so
+a connection producing any traffic at all inside each window is unbounded.
+Verified against the installed SDK, not assumed.
+
+**In the product this is a student's turn hanging for an hour with the lab
+frozen**, and the deadline that exists to prevent exactly that never firing.
+
+Each attempt now runs under a hard wall-clock cap on its own daemon thread and
+is abandoned if it overruns, which is what makes `deadline_seconds` a promise.
+acharya-ai reached the same conclusion from the other direction — a
+per-request timeout *plus* an outer backstop that shuts the executor down with
+`wait=False`.
+
+**Worth stating plainly: neither of this phase's two real defects was in a
+prompt or a guardrail.** Both were in the ported model gateway, and the suite
+found them only because it runs against the real runtime rather than a script.
+
+### Still open on the gateway, for Phase 5
+
+With a 30-second budget and a hard cap, the input validator gets **one**
+attempt, not three — the budget is the binding constraint, and that is the
+correct trade when a student is waiting. Whether a validator should instead get
+two 15-second attempts is a tuning decision with evidence needed behind it, and
+it belongs with Phase 5's rate limits and cost ceilings rather than being
+settled here by guesswork.
+
 ### Other defects found and fixed in this phase
 
 - **Turn counter drift.** Blocked paths saved two rows but incremented the
@@ -483,7 +532,7 @@ reached real verdicts — but the next run will report `26/26` and `10/10` with
 
 | Gate | Result |
 |---|---|
-| `pytest` | **248 passed** (230 before this phase's last round) |
+| `pytest` | **251 passed** (230 before this phase's last round) |
 | `ruff check server/ scripts/ tests/` | clean |
 | `npm run lint` | clean |
 | `npm run test` | **22 passed** — the first frontend tests in the repo; Vitest was configured and unused |
