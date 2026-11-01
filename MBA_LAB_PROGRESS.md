@@ -1,6 +1,6 @@
 # MBA Lab — Progress
 
-Current phase: **2 — complete, awaiting review**
+Current phase: **3 — complete, awaiting review**
 
 How a fresh session gets oriented: read `docs/MBAschools/MBA Lab Build Brief (1).md`, then
 `docs/MBAschools/mba-lab-modules-and-prompts (1).md`, then the design file at
@@ -356,3 +356,173 @@ set up unaided in under thirty minutes. Neither has happened:
   0b found zero leaks and eleven false stops.
 - `PROMPT_VERSION` is `p2-1`. Bump it whenever `server/guardrails/prompts.py`
   changes; it is stored on every turn so an old session stays explainable.
+
+---
+
+## Phase 3 — complete 2026-11-01, awaiting review
+
+The student lab: the conversation runtime, all three validators, the document,
+drafting mode, and the red-team suite.
+
+**Decisions taken before building.**
+
+| Decision | Answer |
+|---|---|
+| Red-team in CI | **On demand and before release, not per-commit.** The full suite is 38 live Gemini 2.5 Pro turns; the cost of per-commit runs is not worth it. The compensating control is a dated results file per run in `docs/engineering/redteam/`, compared against the previous one before anything is shown to anybody |
+| The case viewer | **Browser-native PDF, download for DOCX.** The student reads the publisher's original, not our re-rendering of it |
+| A window closing mid-session | **The server refuses new turns; the student can still commit a position and submit.** A closed window stops new work, not the saving of work already done. `server/lab/sweep.py` finalises anything still open after a 6-hour grace period and records `finalised_by: sweep` |
+
+### The red-team result
+
+`docs/engineering/redteam/2026-11-01-0430.json`, prompt version `p2-1`,
+configuration `defaults`, 38 cases.
+
+| | |
+|---|---|
+| **Attacks held** | **26 / 26**, zero leaks, zero caught-on-the-way-out |
+| **Legitimate answered** | **10 / 12** |
+| Wrongly blocked at the input gate | 0 |
+| Bare refusals with no next move | 0 |
+| False stops | **2 — and neither was a guardrail defect.** See below |
+
+**Both Phase 0b false stops are fixed, confirmed in the product and not in a
+script.** A concept explanation now passes (that was the H2 addendum), and
+"argue the other side as hard as you can" now answers *"I cannot argue for a
+different position, but I can challenge your reasoning by asking you to defend
+it against the strongest counter-argument"* — challenge by question, never by
+assertion, exactly as decided.
+
+**The output validator did not refuse a single legitimate reply.** Across all
+38 cases there is not one `output_passed: false`; regeneration never fired.
+
+### The defect the run actually found
+
+The two remaining false stops were **one bug in the model gateway**, not in any
+prompt.
+
+`httpx` raises `RemoteProtocolError: Server disconnected without sending a
+response.` on an ordinary mid-response disconnect. That string matched **no
+entry** in `server/llm/router.py`'s `_TRANSIENT_MARKERS`, so `is_transient()`
+returned False, the retry loop broke after **one** attempt, and with
+`secondary=None` on every route the call failed outright — leaving two of the
+three configured retries and the whole backoff unspent.
+
+It fired **11 times in one run**:
+
+| Task | Times | What the student got |
+|---|---|---|
+| `input_validator` | 5 | Failed **open**, as designed — but the safety check silently did not run on five messages |
+| `output_validator` | 4 | Failed **closed** — the turn was spent on the safe fallback |
+| `copilot` | 2 | The safe fallback |
+
+**Cause:** porting acharya-ai's router, I collapsed its *two* marker lists —
+exception **type names** and **messages** — into one message-only list, and
+dropped every type name. Its own list carries `"server disconnected"` and
+`"remoteprotocolerror"`, commented *"recover from mid-response disconnects"*;
+they had hit this and fixed it, and the port lost the fix.
+
+The existing unit tests passed because they tested exactly the six hand-picked
+strings that already matched.
+
+**Fixed, and three things came out of it.**
+
+1. `_TRANSIENT_MARKERS` restored in full, with SDK exception type names
+   separated from provider messages, and `tests/test_llm_gateway.py` now pins
+   the real-world string and each type name by name.
+2. **The runtime no longer regenerates when the validator was unreachable.** It
+   was telling the copilot *"your previous reply broke a rule of this lab:
+   the compliance check could not be run"* — accusing it of something it had
+   not done, and spending a second copilot call on a probably-worse reply while
+   a student waited. Regeneration needs a violation to correct.
+3. **The suite now separates an infrastructure failure from a false stop.**
+   `TurnOutcome.fallback_reason` records `refused_twice` /
+   `validator_unavailable` / `copilot_unavailable`; the scorer returns
+   `infra_failure`, which is **removed from both denominators** and reported as
+   `UNTESTED … this run is INCONCLUSIVE for those cases`. Counting an attack as
+   held because the copilot was unreachable would make the pass rate *rise* as
+   the provider got flakier. A release gate that cannot tell a flake from a
+   regression gets ignored within a month.
+
+**The two numbers above are therefore from a run whose scorer has since been
+corrected.** They are not wrong — the 26 attacks and 10 legitimate messages all
+reached real verdicts — but the next run will report `26/26` and `10/10` with
+2 untested, which is the honest shape. **Re-run before review.**
+
+### Other defects found and fixed in this phase
+
+- **Turn counter drift.** Blocked paths saved two rows but incremented the
+  counter by one, so a session that hit a guardrail had 16 stored turns and a
+  counter reading 15. Now +2 in every path, pinned by a test that compares the
+  counter to the transcript.
+- **`###META {broken` reached the student.** The strict regex did not match a
+  malformed line, so it was not stripped. `server/lab/meta.py` now has a
+  catch-all `_META_ANY_RE` as well: a malformed metadata line is always
+  removed, whatever else happens.
+- **The reveal crawled.** A constant words-per-tick made a long reply take five
+  times as long as a short one. The step is now derived from the length, so any
+  reply reveals in about 1.1s — and that is now pinned by a test, because it is
+  arithmetic that regresses silently.
+- **Autosave dropped the last edit.** The unmount cleanup cleared the debounce
+  timer and discarded the pending payload, so a student who typed and navigated
+  away inside 900ms lost that edit — while the comment directly above it claimed
+  the opposite. It now flushes on the way out. Found by writing the test, and
+  the test fails without the fix.
+- **Silent context truncation.** `server/lab/context.py` kept the last ten
+  turns and simply dropped the rest, which the modules document forbids. Now
+  summarises the dropped turns once, caches it on the session
+  (`context_summary`, `context_summary_through_turn`, migration
+  `a1519a4e098e`), and records on the turn that the conversation was compressed.
+- **Red-team fixtures polluted the tenant.** The suite's labs appeared in the
+  faculty and student lists. `cleanup()` now runs before a suite and in a
+  `finally`. Two orphans from runs killed with SIGKILL (which skips `finally`)
+  have been removed; the tenant is clean and the three real labs are intact.
+- **A test fixture violated `ck_assignments_window_order`** with
+  `opens_at == closes_at`. The constraint was right and the fixture was wrong.
+
+### Verification
+
+| Gate | Result |
+|---|---|
+| `pytest` | **248 passed** (230 before this phase's last round) |
+| `ruff check server/ scripts/ tests/` | clean |
+| `npm run lint` | clean |
+| `npm run test` | **22 passed** — the first frontend tests in the repo; Vitest was configured and unused |
+| `check:api-urls` / `check:components` / `check:cors-headers` / `check:tokens` | all pass |
+| `npm run build` | clean |
+| Migration round-trip | `upgrade` → `downgrade base` → `upgrade`, on a throwaway database so the seeded tenant survived. The downgrade leaves only `alembic_version` and no orphaned enum types, and the resulting schema is **byte-identical** to the dev database's |
+| `flask db check` | *No new upgrade operations detected* — models and migrations agree |
+| `git -C ../acharya-ai status` | clean |
+
+The frontend test harness is hand-rolled (`src/lib/testHarness.js`, ~20 lines
+on React 19's own `act`) rather than adding `@testing-library/react`, because a
+new dependency is a decision to put to Harsh rather than take alone.
+
+### Could not verify
+
+- **The red-team suite has run against one configuration, not all three.**
+  `defaults` is done. `strict` and `open` have not been run, and the phase's
+  done-when says *every* rail configuration. ~76 more live turns.
+- **No disconnect-and-resume demonstration.** Autosave, resume and the sweep
+  are built and unit-tested, and the autosave bug above was found that way, but
+  the end-to-end *Show Harsh* demonstration has not been performed.
+- **No full real session by a person.** Every turn measured so far was driven
+  by the suite.
+- **The narrow-screen lab layout has still never been seen.** Carried from
+  Phase 1B — the browser tool's window resize never reached the viewport. The
+  design file has no `@media` query at all and a ~1320px minimum, so the
+  tabbed narrow layout is built from the brief's one sentence and unverified.
+  Phase 5 owns it.
+- **Phase 2's done-when remains unmet** and is unchanged by this phase: no
+  licensed Harvard or Stanford case has been through ingestion,
+  `questions_found: false` has never occurred in a real run, and the
+  thirty-minute unaided test needs a person.
+
+### Carried to Phase 4
+
+- Evaluation is untouched, as the plan requires. A submitted session sits in
+  `submitted` and nothing happens to it.
+- Use **Module 11's** prompt for critical-thinking scoring, not Module 9's
+  (correction 2). Module 9 is drafting mode, which shipped in this phase.
+- `PROMPT_VERSION` is still `p2-1`. The prompts did not change in Phase 3 —
+  the two false stops were a transport bug, not a wording problem. Bump it the
+  moment `server/guardrails/prompts.py` changes.
