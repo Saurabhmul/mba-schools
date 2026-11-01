@@ -12,7 +12,6 @@ from server.llm import parse_json_object
 from server.llm.models_config import ROUTES, route
 from server.llm.router import LLMDeadlineExceeded, is_transient
 
-
 # ------------------------------------------------------------ JSON repair
 
 def test_plain_json_parses():
@@ -54,9 +53,49 @@ def test_unreadable_output_returns_none_rather_than_guessing():
 @pytest.mark.parametrize("message", [
     "503 Service Unavailable", "deadline exceeded", "Connection reset by peer",
     "429 rate limit exceeded", "The model is overloaded", "request timed out",
+    # Every one of these is a mid-flight transport drop, and says nothing about
+    # whether the request was well-formed.
+    "Server disconnected without sending a response.",
+    "peer closed connection without sending complete message body",
+    "[Errno 32] Broken pipe",
+    "Remote end closed connection without response",
+    "IncompleteRead(0 bytes read)",
 ])
 def test_transient_errors_are_recognised(message):
     assert is_transient(RuntimeError(message))
+
+
+def test_a_mid_response_disconnect_is_retried():
+    """The one that got away.
+
+    The first full red-team run lost two legitimate student messages, and
+    skipped the input safety check five more times, to
+    ``Server disconnected without sending a response.`` -- httpx's ordinary
+    mid-response disconnect. It matched no marker, was classified permanent,
+    and burned the turn after a single attempt with two retries unspent.
+
+    It is pinned by name as well as by message because the provider SDK is
+    free to raise it with an empty string.
+    """
+
+    class RemoteProtocolError(RuntimeError):
+        pass
+
+    assert is_transient(RemoteProtocolError("Server disconnected without sending a response."))
+    assert is_transient(RemoteProtocolError())
+
+
+@pytest.mark.parametrize("name", [
+    "RemoteProtocolError", "ConnectError", "ServerDisconnectedError",
+    "ReadError", "WriteError", "IncompleteRead", "APIConnectionError",
+    "APITimeoutError",
+])
+def test_transient_sdk_exception_types_are_recognised_by_name(name):
+    """Provider SDKs put the useful signal in the type name about as often as
+    in the message, so both are matched. acharya-ai's router keeps a separate
+    list of these; porting its spine, we kept only its message list, which is
+    the defect above."""
+    assert is_transient(type(name, (RuntimeError,), {})())
 
 
 @pytest.mark.parametrize("message", [

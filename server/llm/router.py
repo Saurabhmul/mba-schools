@@ -41,14 +41,34 @@ MAX_ATTEMPTS_PER_MODEL = 3
 _BASE_DELAY_SECONDS = 1.0
 _MAX_DELAY_SECONDS = 8.0
 
-# Matched against the whole exception chain, lower-cased. Deliberately short:
-# anything not recognised is treated as permanent, because retrying a genuine
-# bad-request three times is worse than failing once.
+# Matched against the whole exception chain -- **both the type name and the
+# message**, lower-cased -- because provider SDKs put the useful signal in
+# whichever of the two they feel like. Deliberately short: anything not
+# recognised is treated as permanent, because retrying a genuine bad-request
+# three times is worse than failing once.
+#
+# The transport-drop group is not optional. The first full red-team run lost a
+# legitimate student message to ``httpx.RemoteProtocolError: Server
+# disconnected without sending a response.`` -- a plain mid-response
+# disconnect, which matched nothing here, was therefore classified permanent,
+# and burned the student's turn on the safe fallback after a single attempt.
+# acharya-ai's router carries exactly these markers for exactly that reason
+# ("recover from mid-response disconnects"); porting its spine, we dropped its
+# **exception-type-name** list and kept only its message list.
 _TRANSIENT_MARKERS = (
+    # Provider service faults.
     "timeout", "timed out", "deadline", "temporarily", "unavailable",
     "503", "502", "504", "429", "rate limit", "resource exhausted",
-    "connection reset", "connection aborted", "broken pipe", "remote end closed",
     "internal error", "overloaded",
+    # Transport drops. A connection that died mid-flight says nothing about
+    # whether the request was well-formed, so another attempt can succeed.
+    "connection reset", "connection aborted", "connection error",
+    "broken pipe", "remote end closed", "peer closed connection",
+    "server disconnected", "incomplete read", "incomplete chunked read",
+    # The same faults as SDK exception *type* names.
+    "connecterror", "remoteprotocolerror", "remote protocol error",
+    "serverdisconnected", "incompleteread", "readerror", "writeerror",
+    "apiconnectionerror", "apitimeouterror",
 )
 
 
