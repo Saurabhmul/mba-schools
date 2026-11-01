@@ -8,10 +8,21 @@ single prompt.
 Four things are load-bearing, and each is there because its absence cost
 acharya-ai something real.
 
-**A per-request HTTP timeout is mandatory.** Its
+**A per-request HTTP timeout is mandatory, and it is not sufficient.** Its
 ``docs/ingestion_worker_robustness_plan.md`` opens with an incident where "a
 single Gemini call wedged on a half-open socket with no request timeout" and
-hung an entire ingestion forever. A client is never constructed without one.
+hung an entire ingestion forever. A client is never constructed without one --
+but the SDK hands that number to ``httpx`` as a bare value, which makes it a
+**per-read** timeout, not a total one. A connection that produces any traffic
+at all inside each window is unbounded.
+
+That is not theoretical. In the first full red-team run an ``input_validator``
+call on a short prompt ran for **3622 seconds** against a 30-second budget,
+and a ``copilot`` call for **3761** against 90, each ending in a disconnect
+that had never sent a response. So the budget is also enforced here, as a hard
+wall-clock cap on each attempt, which is what makes ``deadline_seconds`` a
+promise rather than a hint. acharya-ai reached the same conclusion from the
+other direction and added an outer backstop that abandons the stuck thread.
 
 **A deadline is a budget, not a provider fault.** ``LLMDeadlineExceeded`` is
 explicitly **not** failover-worthy: retrying a slow call on a second model
@@ -27,6 +38,7 @@ failure can never roll back the work it was measuring.
 from __future__ import annotations
 
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -193,6 +205,44 @@ def _call(spec: ModelSpec, contents, system_instruction, want_json, timeout_seco
                   getattr(usage, "candidates_token_count", 0) or 0)
 
 
+# A small grace on top of the HTTP timeout, so that when the transport does
+# its job its own error -- a ReadTimeout, which is transient and therefore
+# retried -- surfaces instead of our cap, which is not. The cap is the
+# backstop for when the transport does not.
+_CAP_GRACE_SECONDS = 5
+
+
+def _call_within(timeout_seconds: int, task: str, *args):
+    """Run one provider call under a **hard wall-clock cap**.
+
+    The call runs on its own daemon thread and is abandoned if it overruns.
+    Abandoning it is the point: a wedged socket cannot be interrupted from
+    outside, and the alternative -- waiting for it -- is the hour-long hang
+    this exists to prevent. The thread dies on its own when the socket does,
+    and one short-lived thread per model call is affordable at three calls per
+    student turn.
+    """
+    box: dict = {}
+
+    def work():
+        try:
+            box["ok"] = _call(*args, timeout_seconds)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
+            box["err"] = exc
+
+    worker = threading.Thread(target=work, name=f"llm-{task}", daemon=True)
+    worker.start()
+    worker.join(timeout_seconds + _CAP_GRACE_SECONDS)
+
+    if worker.is_alive():
+        raise LLMDeadlineExceeded(
+            f"{task}: the call was still running after {timeout_seconds}s and was abandoned"
+        )
+    if "err" in box:
+        raise box["err"]
+    return box["ok"]
+
+
 # ------------------------------------------------------------------- public
 
 def generate(task: str, *, contents, system_instruction: str | None = None,
@@ -221,8 +271,9 @@ def generate(task: str, *, contents, system_instruction: str | None = None,
             remaining = int(deadline - elapsed) if deadline is not None else 120
             attempts += 1
             try:
-                text, (tokens_in, tokens_out) = _call(
-                    spec, contents, system_instruction, want_json, max(remaining, 5)
+                text, (tokens_in, tokens_out) = _call_within(
+                    max(remaining, 5), task,
+                    spec, contents, system_instruction, want_json,
                 )
             except Exception as exc:  # noqa: BLE001 - classified below
                 last = exc

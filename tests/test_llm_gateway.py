@@ -6,11 +6,13 @@ actually lived.
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
-from server.llm import parse_json_object
-from server.llm.models_config import ROUTES, route
-from server.llm.router import LLMDeadlineExceeded, is_transient
+from server.llm import parse_json_object, router
+from server.llm.models_config import ROUTES, ModelRoute, ModelSpec, route
+from server.llm.router import LLMDeadlineExceeded, LLMUnavailable, is_transient
 
 # ------------------------------------------------------------ JSON repair
 
@@ -164,3 +166,59 @@ def test_the_student_facing_route_has_the_tightest_budget():
     interactive = route("copilot").deadline_seconds
     assert interactive < route("case_extraction").deadline_seconds
     assert interactive < route("evaluation").deadline_seconds
+
+
+# ------------------------------------------------------- the wall-clock cap
+
+def test_a_wedged_call_is_abandoned_at_the_budget(monkeypatch):
+    """``deadline_seconds`` has to be a promise, not a hint.
+
+    The SDK hands our timeout to httpx as a bare number, which makes it a
+    per-read timeout rather than a total one, so a connection that dribbles
+    is unbounded. In the first full red-team run an input-validator call on a
+    short prompt ran for 3622 seconds against a 30-second budget. Nothing in
+    the retry loop could stop it: the deadline was only ever checked between
+    attempts.
+    """
+    started = time.monotonic()
+
+    def never_returns(*_args, **_kwargs):
+        time.sleep(30)
+        raise AssertionError("the cap did not fire")
+
+    monkeypatch.setattr(router, "_call", never_returns)
+    monkeypatch.setattr(router, "_CAP_GRACE_SECONDS", 0)
+    monkeypatch.setattr(router, "_record", lambda *a, **k: None)
+
+    route = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=1)
+    with pytest.raises(LLMUnavailable):
+        router.generate("copilot", contents="hi", model_route=route)
+
+    # Bounded by the budget, not by the stubbed sleep.
+    assert time.monotonic() - started < 10
+
+
+def test_the_cap_does_not_fire_on_a_call_that_returns_in_time(monkeypatch):
+    monkeypatch.setattr(router, "_call",
+                        lambda *a, **k: ("a reply", (1, 2)))
+    monkeypatch.setattr(router, "_record", lambda *a, **k: None)
+
+    route = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=30)
+    result = router.generate("copilot", contents="hi", model_route=route)
+    assert result.text == "a reply"
+    assert result.attempts == 1
+
+
+def test_a_provider_error_still_surfaces_on_the_callers_thread(monkeypatch):
+    """The cap runs the call on another thread. An exception raised there must
+    still reach the retry loop, or every provider fault becomes a silent
+    success."""
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("400 invalid argument")
+
+    monkeypatch.setattr(router, "_call", boom)
+    monkeypatch.setattr(router, "_record", lambda *a, **k: None)
+
+    route = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=30)
+    with pytest.raises(LLMUnavailable, match="invalid argument"):
+        router.generate("copilot", contents="hi", model_route=route)
