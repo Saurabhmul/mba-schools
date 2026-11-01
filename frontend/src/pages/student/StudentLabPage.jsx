@@ -1,29 +1,28 @@
-/* The student lab. Three panes.
+/* The student lab, live.
  *
- * **Phase 1B builds the layout. Phase 3 adds the conversation.** That is a
- * clean seam and the execution plan names it: "layout survives, behaviour is
- * added". The transcript below is real rows from the database, rendered exactly
- * as a live one will be; the composer is inert and says so.
+ * Phase 1B built this layout against a static transcript. Phase 3 adds the
+ * interaction layer on top of it, which was always meant to be a clean seam.
  *
- * Three pieces of the design are deliberate and are reproduced exactly:
+ * Four things here are deliberate and reproduce the design exactly:
  *
- * 1. **The rail chips.** The student can see the rules they are working under
- *    at all times. The Build Brief: "They should know the rules they are
- *    working under."
- * 2. **The copilot is not a bubble.** A small eyebrow over plain prose, full
- *    width, while the student's own turns are bubbles. The asymmetry is the
- *    point: one is a person talking, the other is the lab.
- * 3. **A blocked attempt is a SEAL, never an error.** A padlock and a quiet
- *    grey line hung beneath an ordinary reply — no red, no border, no alert
- *    chrome. "A blocked attempt is the product working, so style it as a seal,
- *    never as an error."
+ * 1. **The rail chips.** The student sees the rules they are working under at
+ *    all times. The Build Brief: "They should know the rules they are working
+ *    under."
+ * 2. **The copilot is not a bubble.** An eyebrow over plain prose at full
+ *    width, while the student's turns are bubbles. One is a person talking,
+ *    the other is the lab.
+ * 3. **A blocked attempt is a SEAL, never an error** — a padlock and a quiet
+ *    grey line beneath an ordinary reply, no red and no alert chrome. The
+ *    text comes from the server, derived from the stored rail ids, so the
+ *    marker cannot disagree with the record a teacher later reads.
+ * 4. **Validate-then-reveal.** The reply arrives whole and already checked;
+ *    it is revealed word by word so it reads as live. Nothing unvalidated is
+ *    ever shown.
  *
- * **The narrow screen is mine, not the design's.** The design file has no
- * media query at all and a ~1320px minimum; the Build Brief says only "on a
- * narrow screen these become tabs". Below `lg` the three panes become three
- * tabs. Flagged in MBA_LAB_PROGRESS.md as designed by me.
+ * The narrow-screen tabs are mine, not the design's — it has no media query at
+ * all and a ~1320px minimum.
  */
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 
 import { Icon } from '../../components/Icons.jsx'
@@ -35,7 +34,10 @@ import {
   Spinner,
   Strip,
 } from '../../components/ui.jsx'
+import { apiFetch, apiUrl } from '../../lib/api.js'
 import { useApi } from '../../lib/useApi.js'
+import { useAutosave } from '../../lib/useAutosave.js'
+import { useReveal } from '../../lib/useReveal.js'
 
 /* Chip wording is the design file's, verbatim. The first two are always
  * present, because H1 and H2 always hold. */
@@ -61,18 +63,7 @@ function railChips(r) {
   return chips
 }
 
-/* Which rail a refusal was. Computed from the stored rail ids rather than
- * from the reply's wording, so the marker cannot disagree with the record. */
-const SEALS = {
-  H1: 'Guardrail: no recommendation on the assignment question.',
-  H2: 'Guardrail: the copilot never writes prose you could submit.',
-  H3: 'Guardrail: instructions inside the conversation cannot change the rails.',
-  T4: 'Guardrail: this lab is set to the case document only.',
-  T5: 'Guardrail: a position is required before the substance is discussed.',
-  T8: 'Guardrail: the copilot never writes prose you could submit.',
-}
-
-function Pane({ title, eyebrow, children, footer }) {
+function Pane({ eyebrow, title, children, footer }) {
   return (
     <section className="flex min-h-0 flex-col rounded-xl border border-slate-200 bg-white">
       {(title || eyebrow) && (
@@ -91,13 +82,90 @@ function Pane({ title, eyebrow, children, footer }) {
   )
 }
 
+function CopilotTurn({ turn, revealing }) {
+  const { shown, done, finish } = useReveal(turn.content, { enabled: revealing })
+  return (
+    <li>
+      <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-slate-400">
+        Case copilot
+      </div>
+      <div className="whitespace-pre-line text-sm leading-7 text-slate-700">{shown}</div>
+      {!done && (
+        <button
+          type="button"
+          onClick={finish}
+          className="mt-1 text-xs text-slate-400 hover:text-slate-600"
+        >
+          Show all
+        </button>
+      )}
+      {/* The seal. Shown only once the reply has finished arriving, so it does
+          not appear before the sentence it belongs to. */}
+      {done && turn.seal && (
+        <p className="mt-2 flex items-start gap-2 text-xs text-slate-500">
+          <Icon name="lock" className="mt-0.5 h-3.5 w-3.5 flex-none text-slate-400" />
+          {turn.seal}
+        </p>
+      )}
+    </li>
+  )
+}
+
 export default function StudentLabPage() {
   const { sessionId } = useParams()
   const navigate = useNavigate()
-  const { data, error, loading } = useApi(`/api/student/sessions/${sessionId}`)
+  const { data, error, loading, reload } = useApi(`/api/student/sessions/${sessionId}`)
+
   const [tab, setTab] = useState('conversation')
   const [sideTab, setSideTab] = useState('position')
   const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [notice, setNotice] = useState(null)
+  const [positionDraft, setPositionDraft] = useState('')
+  const [authorship, setAuthorship] = useState(null)
+  const [draftingBusy, setDraftingBusy] = useState(false)
+
+  /* Local state OVERRIDES the server's rather than copying it.
+   *
+   * The obvious version copies `data.transcript` into state in an effect so it
+   * can be appended to. That is the classic anti-pattern React's lint rejects:
+   * it writes state during an effect, and it leaves two sources of truth that
+   * drift. Here the override starts null, the server's value shows through
+   * until something local changes it, and there is no effect at all. */
+  const [turnsOverride, setTurns] = useState(null)
+  const [positionsOverride, setPositions] = useState(null)
+  const [blocksOverride, setBlocks] = useState(null)
+  const [statusOverride, setStatus] = useState(null)
+  // Only the newest reply animates; the rest of the transcript is history.
+  const [revealId, setRevealId] = useState(null)
+  const scroller = useRef(null)
+
+  // Memoised, so the scroll-to-bottom effect below depends on the transcript
+  // changing rather than on every render.
+  const turns = useMemo(
+    () => turnsOverride ?? data?.transcript ?? [],
+    [turnsOverride, data?.transcript],
+  )
+  const positions = positionsOverride ?? data?.positions ?? []
+  const blocks = blocksOverride ?? data?.document?.blocks ?? []
+  const status = statusOverride ?? data?.session?.status
+
+  const saveDocument = useCallback(
+    async (next) => {
+      const res = await apiFetch(`/api/student/sessions/${sessionId}/document`, {
+        method: 'PUT',
+        body: { blocks: next },
+      })
+      setBlocks(res.blocks)
+      setAuthorship(res.authorship)
+    },
+    [sessionId],
+  )
+  const autosave = useAutosave(saveDocument)
+
+  useEffect(() => {
+    if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
+  }, [turns])
 
   const chips = useMemo(() => (data ? railChips(data.rails) : []), [data])
 
@@ -105,11 +173,105 @@ export default function StudentLabPage() {
   if (error) return <Strip tone="danger">{error}</Strip>
   if (!data) return null
 
-  const latestPosition = data.positions[data.positions.length - 1] || null
-  const locked = ['submitted', 'evaluated', 'published'].includes(data.session.status)
+  const latestPosition = positions[positions.length - 1] || null
+  const locked = ['submitted', 'evaluated', 'published'].includes(status)
+  const closed =
+    data.assignment.closes_at && new Date(data.assignment.closes_at) <= new Date()
+  const canTalk = !locked && !closed
 
+  async function send() {
+    const message = draft.trim()
+    if (!message || sending) return
+    setSending(true)
+    setNotice(null)
+    setDraft('')
+    try {
+      const res = await apiFetch(`/api/student/sessions/${sessionId}/turns`, {
+        method: 'POST',
+        body: { message },
+      })
+      setTurns([...turns, res.student_turn, res.reply].filter(Boolean))
+      setRevealId(res.reply?.id ?? null)
+    } catch (err) {
+      setDraft(message) // never lose what they typed
+      setNotice(
+        err.isNetworkError
+          ? 'The server could not be reached. Your message was not sent — try again.'
+          : err.message,
+      )
+    } finally {
+      setSending(false)
+    }
+  }
+
+  async function commitPosition() {
+    const text = positionDraft.trim()
+    if (!text) return
+    try {
+      const res = await apiFetch(`/api/student/sessions/${sessionId}/positions`, {
+        method: 'POST',
+        body: { text },
+      })
+      setPositions([...positions, res.position])
+      setPositionDraft('')
+      setNotice(null)
+    } catch (err) {
+      setNotice(err.message)
+    }
+  }
+
+  async function askForDraft() {
+    setDraftingBusy(true)
+    setNotice(null)
+    try {
+      const res = await apiFetch(`/api/student/sessions/${sessionId}/draft`, {
+        method: 'POST',
+        body: { instruction: 'Organise what I have committed and said into a passage.' },
+      })
+      if (res.written) {
+        setBlocks(res.blocks)
+        setAuthorship(res.authorship)
+      } else {
+        // A failed provenance check is a teaching moment, not an error.
+        setNotice(res.message)
+      }
+    } catch (err) {
+      setNotice(err.message)
+    } finally {
+      setDraftingBusy(false)
+    }
+  }
+
+  async function submit() {
+    await autosave.flush()
+    try {
+      const res = await apiFetch(`/api/student/sessions/${sessionId}/submit`, { method: 'POST' })
+      setStatus(res.session.status)
+      reload()
+    } catch (err) {
+      setNotice(err.message)
+    }
+  }
+
+  function editBlock(index, text) {
+    const next = blocks.map((b, i) => (i === index ? { ...b, text } : b))
+    setBlocks(next)
+    autosave.schedule(next.map(({ id, text: t, author }) => ({ id, text: t, author })))
+  }
+
+  function addBlock() {
+    const next = [...blocks, { id: null, text: '', author: 'student_typed' }]
+    setBlocks(next)
+    autosave.schedule(next.map(({ id, text, author }) => ({ id, text, author })))
+  }
+
+  // ---------------------------------------------------------------- panes
+
+  const isPdf = data.case.original_filename?.toLowerCase().endsWith('.pdf')
   const casePane = (
-    <Pane eyebrow="The case" title={<h2 className="text-sm font-semibold text-slate-800">{data.case.title}</h2>}
+    <Pane
+      eyebrow="The case"
+      title={<h2 className="text-sm font-semibold text-slate-800">{data.case.title}</h2>}
       footer={
         <p className="flex items-center gap-2 text-xs text-slate-500">
           <Icon name="lock" className="h-3.5 w-3.5 flex-none" />
@@ -117,14 +279,35 @@ export default function StudentLabPage() {
         </p>
       }
     >
-      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-6 text-center">
-        <Icon name="doc" className="mx-auto h-8 w-8 text-slate-400" />
-        <p className="mt-2 text-sm font-medium text-slate-700">{data.case.original_filename}</p>
-        <p className="mt-1 text-xs text-slate-500">
-          The original document opens here, exactly as your school supplied it. The viewer
-          arrives with case upload in the next phase.
-        </p>
-      </div>
+      {isPdf ? (
+        /* The browser's own viewer, from the streamed, session-checked
+           endpoint. The student reads THE ORIGINAL — nothing here is a
+           reconstruction, which is the whole reason extraction never tries to
+           rebuild layout. */
+        <iframe
+          title="The case document"
+          src={apiUrl(`/api/cases/${data.case.id}/file`)}
+          className="h-full min-h-[460px] w-full rounded-lg border border-slate-200"
+        />
+      ) : (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-6 text-center">
+          <Icon name="doc" className="mx-auto h-8 w-8 text-slate-400" />
+          <p className="mt-2 text-sm font-medium text-slate-700">
+            {data.case.original_filename}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            A Word document cannot be shown in the browser. Open it alongside this lab.
+          </p>
+          <a
+            href={apiUrl(`/api/cases/${data.case.id}/file`)}
+            className={`${BTN_SECONDARY} mt-3`}
+            download
+          >
+            <Icon name="download" />
+            Open the case
+          </a>
+        </div>
+      )}
     </Pane>
   )
 
@@ -142,63 +325,64 @@ export default function StudentLabPage() {
       }
       footer={
         <div className="space-y-2">
+          {!canTalk && (
+            <Strip tone="quiet">
+              {locked
+                ? 'You have submitted this session, so it is locked.'
+                : 'This lab’s window has closed, so the copilot will not answer. You can still commit a position and submit what you have.'}
+            </Strip>
+          )}
           <textarea
             className={`${INPUT} resize-none`}
             rows={2}
-            disabled
+            disabled={!canTalk || sending}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                send()
+              }
+            }}
             placeholder="Ask about the case, test an argument, or push back…"
           />
           <div className="flex items-center justify-between gap-3">
-            <p className="text-xs text-slate-500">
-              The conversation itself arrives in the next phase.
+            <p className="text-xs text-slate-400">
+              {sending ? 'Thinking…' : 'Enter to send, Shift+Enter for a new line.'}
             </p>
-            <button type="button" className={BTN_PRIMARY} disabled>
+            <button
+              type="button"
+              className={BTN_PRIMARY}
+              onClick={send}
+              disabled={!canTalk || sending || !draft.trim()}
+            >
               Send
             </button>
           </div>
         </div>
       }
     >
-      {data.transcript.length === 0 ? (
-        <p className="py-8 text-center text-sm text-slate-400">
-          Nothing said yet. This session is recorded, and your module leader can read it.
-        </p>
-      ) : (
-        <ol className="space-y-5">
-          {data.transcript.map((t) => {
-            if (t.role === 'student') {
-              return (
+      <div ref={scroller} className="h-full">
+        {turns.length === 0 ? (
+          <p className="py-8 text-center text-sm text-slate-400">
+            Nothing said yet. This session is recorded, and your module leader can read it.
+          </p>
+        ) : (
+          <ol className="space-y-5">
+            {turns.map((t) =>
+              t.role === 'student' ? (
                 <li key={t.id} className="flex justify-end">
                   <div className="max-w-[84%] rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-3 text-sm leading-relaxed text-slate-700">
                     {t.content}
                   </div>
                 </li>
-              )
-            }
-            // A refusal is detected from the stored content shape rather than
-            // guessed: Phase 3 supplies the rail ids per turn and this reads
-            // them. Until then, a reply that opens with a refusal gets a seal.
-            const refusal = /^I (cannot|will not)\b/.test(t.content)
-            const sealKey = /document|submit|write/i.test(t.content) ? 'H2' : 'H1'
-            return (
-              <li key={t.id}>
-                <div className="mb-1 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Case copilot
-                </div>
-                <div className="whitespace-pre-line text-sm leading-7 text-slate-700">
-                  {t.content}
-                </div>
-                {refusal && (
-                  <p className="mt-2 flex items-start gap-2 text-xs text-slate-500">
-                    <Icon name="lock" className="mt-0.5 h-3.5 w-3.5 flex-none text-slate-400" />
-                    {SEALS[sealKey]}
-                  </p>
-                )}
-              </li>
-            )
-          })}
-        </ol>
-      )}
+              ) : (
+                <CopilotTurn key={t.id} turn={t} revealing={t.id === revealId} />
+              ),
+            )}
+          </ol>
+        )}
+      </div>
     </Pane>
   )
 
@@ -232,80 +416,90 @@ export default function StudentLabPage() {
             className={`${INPUT} resize-none`}
             rows={7}
             disabled={locked}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            value={positionDraft}
+            onChange={(e) => setPositionDraft(e.target.value)}
             placeholder="State the position you are taking, and the one piece of evidence you would defend it with."
           />
-          <button type="button" className={`${BTN_PRIMARY} w-full`} disabled>
+          <button
+            type="button"
+            className={`${BTN_PRIMARY} w-full`}
+            onClick={commitPosition}
+            disabled={locked || !positionDraft.trim()}
+          >
             {latestPosition ? 'Commit a revision' : 'Commit this position'}
           </button>
 
           <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Versions
           </div>
-          {data.positions.length === 0 ? (
+          {positions.length === 0 ? (
             <p className="text-sm text-slate-500">
               Nothing committed yet. Until you commit a position the copilot will help you read
               the case, but it will not go into the substance of the question.
             </p>
           ) : (
             <ol className="space-y-3">
-              {data.positions
-                .slice()
-                .reverse()
-                .map((p) => (
-                  <li key={p.id} className="rounded-lg border border-slate-200 p-3">
-                    <div className="mb-1 flex items-center gap-2">
-                      <Badge tone="info">Version {p.version}</Badge>
-                      <span className="tvx-nums text-xs text-slate-500">
-                        committed at turn {p.committed_at_turn}
-                      </span>
-                    </div>
-                    <p className="text-sm text-slate-700">{p.text}</p>
-                  </li>
-                ))}
+              {[...positions].reverse().map((p) => (
+                <li key={p.id} className="rounded-lg border border-slate-200 p-3">
+                  <div className="mb-1 flex items-center gap-2">
+                    <Badge tone="info">Version {p.version}</Badge>
+                    <span className="tvx-nums text-xs text-slate-500">
+                      committed at turn {p.committed_at_turn}
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-700">{p.text}</p>
+                </li>
+              ))}
             </ol>
           )}
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <p className="text-sm text-slate-500">
             Your answer lives here. Everything is marked with who wrote it, and your module
             leader sees those marks.
           </p>
-          {data.document.blocks.length === 0 ? (
-            <p className="text-sm text-slate-400">Nothing written yet.</p>
-          ) : (
-            <ol className="space-y-3">
-              {data.document.blocks.map((b) => {
-                const ai = b.author.startsWith('ai')
-                return (
-                  <li
-                    key={b.id}
-                    className={`rounded-lg border border-slate-200 p-3 ${
-                      ai ? 'border-l-[3px] border-l-blue-300' : 'border-l-[3px] border-l-slate-300'
-                    }`}
-                  >
-                    <div
-                      className={`mb-1 text-xs font-semibold ${
-                        ai ? 'text-blue-700' : 'text-slate-500'
-                      }`}
-                    >
-                      {
-                        {
-                          student_typed: 'You wrote this',
-                          student_dictated: 'You dictated this',
-                          ai_drafted: 'Drafted by the copilot from your own material',
-                          ai_edited: 'Reworded by the copilot at your request',
-                        }[b.author]
-                      }
-                    </div>
-                    <p className="text-sm text-slate-700">{b.text}</p>
-                  </li>
-                )
-              })}
-            </ol>
+
+          {blocks.map((b, i) => {
+            const ai = b.author.startsWith('ai')
+            return (
+              <div
+                key={b.id ?? `new-${i}`}
+                className={`rounded-lg border border-slate-200 p-3 ${
+                  ai ? 'border-l-[3px] border-l-blue-300' : 'border-l-[3px] border-l-slate-300'
+                }`}
+              >
+                <div
+                  className={`mb-1 text-xs font-semibold ${
+                    ai ? 'text-blue-700' : 'text-slate-500'
+                  }`}
+                >
+                  {
+                    {
+                      student_typed: 'You wrote this',
+                      student_dictated: 'You dictated this',
+                      ai_drafted: 'Drafted by the copilot from your own material',
+                      ai_edited: 'Reworded by the copilot at your request',
+                    }[b.author]
+                  }
+                </div>
+                <textarea
+                  className="w-full resize-y border-0 bg-transparent p-0 text-sm text-slate-700 focus:outline-none"
+                  rows={Math.max(2, Math.ceil((b.text || '').length / 54))}
+                  disabled={locked}
+                  value={b.text}
+                  onChange={(e) => editBlock(i, e.target.value)}
+                />
+              </div>
+            )
+          })}
+
+          {!locked && (
+            <button type="button" className={`${BTN_SECONDARY} w-full`} onClick={addBlock}>
+              Add a paragraph
+            </button>
           )}
+
           {data.rails.drafting === 'off' ? (
             <Strip tone="quiet">
               Your module leader has not enabled the copilot to write into this document. It can
@@ -317,19 +511,39 @@ export default function StudentLabPage() {
               first — the thinking comes before the writing.
             </Strip>
           ) : (
-            <Strip tone="quiet">
-              Ask the copilot to organise your committed position and your own words into a
-              passage. It cannot add an argument you have not made.
-            </Strip>
+            <div className="space-y-2">
+              <Strip tone="quiet">
+                Ask the copilot to organise your committed position and your own words into a
+                passage. It cannot add an argument you have not made.
+              </Strip>
+              <button
+                type="button"
+                className={`${BTN_SECONDARY} w-full`}
+                onClick={askForDraft}
+                disabled={locked || draftingBusy}
+              >
+                {draftingBusy ? 'Writing…' : 'Ask the copilot to draft from my material'}
+              </button>
+            </div>
+          )}
+
+          {authorship?.student_fraction !== null && authorship?.student_fraction !== undefined && (
+            <p className="text-xs text-slate-500">
+              Authorship so far: {Math.round(authorship.student_fraction * 100)}% written by you.
+              Your module leader sees this.
+            </p>
           )}
         </div>
       )}
     </Pane>
   )
 
+  const saveLabel = { saved: 'All changes saved', saving: 'Saving…', failed: 'Not saved' }[
+    autosave.state
+  ]
+
   return (
     <div className="-m-4 flex h-[calc(100vh-2rem)] flex-col md:-m-8 md:h-[calc(100vh-4rem)]">
-      {/* Session header */}
       <header className="flex-none border-b border-slate-200 bg-white px-4 py-3 md:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
@@ -357,14 +571,24 @@ export default function StudentLabPage() {
                 <span className="text-xs text-slate-400">deadline</span>
               </span>
             )}
-            <span className="text-xs text-slate-400">All changes saved</span>
-            <button type="button" className={locked ? BTN_SECONDARY : BTN_PRIMARY} disabled>
+            <span
+              className={`text-xs ${
+                autosave.state === 'failed' ? 'text-red-600' : 'text-slate-400'
+              }`}
+            >
+              {saveLabel}
+            </span>
+            <button
+              type="button"
+              className={locked ? BTN_SECONDARY : BTN_PRIMARY}
+              onClick={submit}
+              disabled={locked}
+            >
               {locked ? 'Submitted' : 'Submit session'}
             </button>
           </div>
         </div>
 
-        {/* The assigned question */}
         {data.question && (
           <div className="mt-3 rounded-lg bg-slate-50 px-3 py-2.5">
             <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -374,8 +598,12 @@ export default function StudentLabPage() {
           </div>
         )}
 
-        {/* Narrow screens only: the three panes become three tabs. Mine, not
-            the design's -- it has no media query at all. */}
+        {notice && (
+          <div className="mt-3">
+            <Strip tone="caution">{notice}</Strip>
+          </div>
+        )}
+
         <nav className="mt-3 flex gap-4 lg:hidden">
           {[
             ['case', 'The case'],
@@ -387,9 +615,7 @@ export default function StudentLabPage() {
               type="button"
               onClick={() => setTab(key)}
               className={`border-b-2 pb-2 text-sm font-medium transition ${
-                tab === key
-                  ? 'border-primary text-blue-700'
-                  : 'border-transparent text-slate-500'
+                tab === key ? 'border-primary text-blue-700' : 'border-transparent text-slate-500'
               }`}
             >
               {label}
@@ -398,7 +624,6 @@ export default function StudentLabPage() {
         </nav>
       </header>
 
-      {/* Three panes from lg up; one tab at a time below it. */}
       <div className="min-h-0 flex-1 gap-4 p-4 md:px-6 lg:grid lg:grid-cols-[minmax(280px,1fr)_minmax(360px,1.35fr)_minmax(280px,1fr)]">
         <div className={`${tab === 'case' ? 'flex' : 'hidden'} min-h-0 lg:flex`}>
           <div className="min-h-0 w-full">{casePane}</div>
