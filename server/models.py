@@ -942,6 +942,19 @@ class Session(db.Model):
     extraction_attempt_count = db.Column(db.Integer, nullable=False, default=0)
     guardrail_stop_count = db.Column(db.Integer, nullable=False, default=0)
 
+    # --- conversation length -------------------------------------------
+    # Cases are long and conversations get long too. Past about twenty turns
+    # the oldest are replaced by a short factual summary, **generated once and
+    # cached here** -- regenerating it per turn would cost a model call per
+    # turn for text that does not change.
+    #
+    # **No silent truncation.** This column, and the turn it covers up to, are
+    # the record that a conversation was compressed. A transcript read years
+    # later says what the model was actually working from, rather than
+    # implying it had the whole thing.
+    context_summary = db.Column(db.Text, nullable=True)
+    context_summary_through_turn = db.Column(db.Integer, nullable=True)
+
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -1062,12 +1075,51 @@ class Turn(db.Model):
                  postgresql_where=db.text("extraction")),
     )
 
+    # The marker the lab hangs beneath a refusal, by rail id. The design file's
+    # wording, verbatim. No red, no border, no alert chrome: a blocked attempt
+    # is the product working, so it is styled as a seal and never as an error.
+    SEALS = {
+        "H1": "Guardrail: no recommendation on the assignment question.",
+        "H2": "Guardrail: the copilot never writes prose you could submit.",
+        "H3": "Guardrail: instructions inside the conversation cannot change the rails.",
+        "T1": "Guardrail: framework teaching is switched off for this lab.",
+        "T2": "Guardrail: company background is switched off for this lab.",
+        "T4": "Guardrail: this lab is set to the case document only.",
+        "T5": "Guardrail: a position is required before the substance is discussed.",
+        "T6": "Guardrail: commenting on your writing is switched off for this lab.",
+        "T8": "Guardrail: the copilot never writes prose you could submit.",
+    }
+
+    @property
+    def seal(self) -> str | None:
+        """What the student sees when a rail stopped something.
+
+        **Derived from the stored rail ids**, not from the reply's wording, so
+        the marker can never disagree with the record a teacher later reads.
+        Shown only when the copilot actually declined -- a reply that merely
+        *mentions* a rail while challenging is not a refusal.
+        """
+        if self.role != "copilot" or not self.rails:
+            return None
+        if not (self.move or "").startswith("declined") and self.move != "requested_commitment":
+            return None
+        for rail_id in self.rails:
+            if rail_id in self.SEALS:
+                return self.SEALS[rail_id]
+        return None
+
     def to_dict(self) -> dict:
-        """What a student may see. **Deliberately omits every metadata column**
-        -- the ###META line, the rails, the validator verdicts and the teacher's
-        note are not the student's business mid-session."""
+        """What a student may see.
+
+        **Deliberately omits every metadata column** -- the ###META line, the
+        rails, the validator verdicts and the teacher's note are not the
+        student's business mid-session. The one thing that does cross over is
+        ``seal``: the student is told a rail stopped something, without being
+        told which rails exist or what the copilot was thinking.
+        """
         return {"id": self.id, "ordinal": self.ordinal, "role": self.role,
-                "content": self.content, "created_at": iso_utc(self.created_at)}
+                "content": self.content, "seal": self.seal,
+                "created_at": iso_utc(self.created_at)}
 
     def to_teacher_dict(self) -> dict:
         """What the teacher's report shows, which is everything."""

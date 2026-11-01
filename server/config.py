@@ -145,6 +145,13 @@ def job_poll_seconds() -> int:
     return _int_env("JOB_POLL_SECONDS", 5)
 
 
+def session_sweep_grace_hours() -> int:
+    """How long after a lab's window closes a session is left alone before it
+    is finalised. Submit is what locks a session, so this is the gap between
+    "the copilot stopped answering" and "this is final"."""
+    return _int_env("SESSION_SWEEP_GRACE_HOURS", 6)
+
+
 # --- object storage ------------------------------------------------------
 
 def r2_account_id() -> str | None:

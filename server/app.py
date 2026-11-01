@@ -179,6 +179,10 @@ def create_app() -> Flask:
     from server.student_portal.routes import student_bp
     app.register_blueprint(student_bp)
 
+    # The live lab: turns, positions, the document, drafting, submit.
+    from server.lab.routes import lab_bp
+    app.register_blueprint(lab_bp)
+
     # --- routes -------------------------------------------------------------
 
     @app.get("/health")
@@ -199,6 +203,7 @@ def create_app() -> Flask:
     # Importing a handler module is what registers it. Retention is the only one
     # in Phase 1A; extraction, vision and evaluation join it in Phases 2 and 4.
     from server.cases import ingest, retention  # noqa: F401
+    from server.lab import sweep  # noqa: F401
 
     logger.info("app created", case_key_fingerprint=key_fingerprint,
                 data_region=config.data_region(), cors_origins=len(origins))
