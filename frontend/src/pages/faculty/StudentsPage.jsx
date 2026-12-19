@@ -14,6 +14,7 @@ import {
   BTN_SECONDARY,
   Badge,
   Card,
+  CopyValue,
   EmptyState,
   Field,
   INPUT,
@@ -88,8 +89,10 @@ export default function StudentsPage() {
             <strong>Give this to {issued.email} now.</strong>{' '}
             {issued.password ? (
               <>
-                Password: <code className="tvx-nums font-semibold">{issued.password}</code>. You
-                can read it back from the table below until they change it.
+                You can read it back from the table below until they change it.
+                <span className="mt-2 flex items-center gap-2">
+                  Password: <CopyValue value={issued.password} />
+                </span>
               </>
             ) : (
               <>
@@ -202,9 +205,7 @@ export default function StudentsPage() {
                         ) : cred.error ? (
                           <span className="text-xs text-red-600">{cred.error}</span>
                         ) : cred.password ? (
-                          <code className="tvx-nums text-sm font-semibold text-slate-800">
-                            {cred.password}
-                          </code>
+                          <CopyValue value={cred.password} />
                         ) : cred.password_changed_by_student ? (
                           <span className="text-xs text-slate-500">
                             Changed by the student — reset to issue a new one

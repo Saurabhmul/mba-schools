@@ -23,6 +23,14 @@ from flask import Blueprint, jsonify
 from sqlalchemy import func
 
 from server.auth.guards import faculty_required, requires_permission
+from server.evaluation.cohort import (
+    COHORT_MIN_SESSIONS,
+    bands_for,
+    effective_scores,
+    median,
+)
+from server.evaluation.evaluator import student_authored_fraction
+from server.lab import integrity_log
 from server.models import (
     EVAL_DIMENSIONS,
     Assignment,
@@ -41,8 +49,9 @@ reports_bp = Blueprint("reports", __name__, url_prefix="/api")
 
 # Below this, no aggregate is produced. Five is the number the execution plan
 # uses for its own end-to-end check, and it is about the smallest group where a
-# median says anything at all.
-COHORT_MIN_SESSIONS = 5
+# median says anything at all. Defined once, in ``server.evaluation.cohort``,
+# because a floor that differed between the per-student band and the cohort
+# page would show a comparison on one screen and refuse it on the other.
 
 
 @reports_bp.get("/evaluations")
@@ -133,15 +142,10 @@ def student_report(session_id: int):
         })
 
     doc = Document.query.filter_by(session_id=sess.id).first()
-    blocks = []
-    authored = None
-    if doc:
-        blocks = [b.to_dict() for b in doc.blocks.order_by(DocumentBlock.ordinal)]
-        total_chars = sum(len(b["text"]) for b in blocks)
-        if total_chars:
-            student_chars = sum(len(b["text"]) for b in blocks
-                                if b["author"].startswith("student"))
-            authored = round(student_chars / total_chars, 2)
+    blocks = [b.to_dict() for b in doc.blocks.order_by(DocumentBlock.ordinal)] if doc else []
+    # One implementation, shared with the evaluator that stores it, so the
+    # number on the report cannot disagree with the number on the evaluation.
+    authored = student_authored_fraction(sess)
 
     ev = sess.evaluation
     return jsonify(
@@ -156,7 +160,21 @@ def student_report(session_id: int):
         transcript=[t.to_teacher_dict() for t in turns],
         document={"blocks": blocks, "student_authored_fraction": authored},
         evaluation=ev.to_dict() if ev else None,
+        # The scores as the teacher has left them: an override replaces the
+        # model's reading, and the original stays visible beside it.
+        effective_scores=effective_scores(ev) if ev else None,
         overrides=[o.to_dict() for o in (ev.overrides if ev else [])],
+        # Above / at / below the cohort, per dimension -- or an honest refusal
+        # to say while too few sessions have been read.
+        cohort=bands_for(ev) if ev else None,
+        # What this student did with their screen: how many times they left,
+        # for how long in total, and whether the session was taken from them.
+        #
+        # **None when there is nothing to show**, rather than a row of zeroes.
+        # A line reading "left 0 times" on every report turns the screen into a
+        # suspicion list with the whole cohort on it. It is a record, not a
+        # verdict: the teacher reads it and decides.
+        integrity=integrity_log.summary_for(sess),
         # Stated in the payload, not only in the UI, so no client can present
         # this as anything else.
         formative=True,
@@ -198,19 +216,22 @@ def cohort_report(assignment_id: int):
     # Worst-first, which is how acharya-ai's batch analysis ranks and how the
     # design reads: the weakest dimension at the top, because that is the one
     # worth teaching into.
+    # Effective scores: a teacher's override replaces the model's reading
+    # everywhere a score is read, including here. A cohort median computed from
+    # values the teacher has already corrected would disagree with every
+    # individual report on the same screen.
+    effective = {e.id: effective_scores(e) for e in evaluated}
+
     dimensions = []
     for d in EVAL_DIMENSIONS:
-        scores = [getattr(e, d) for e in evaluated if getattr(e, d) is not None]
+        scores = [v for v in (effective[e.id][d] for e in evaluated) if v is not None]
         if not scores:
             dimensions.append({"dimension": d, "assessable": False, "n": 0})
             continue
-        ordered = sorted(scores)
-        mid = len(ordered) // 2
-        median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
         dimensions.append({
             "dimension": d, "assessable": True, "n": len(scores),
             "mean": round(sum(scores) / len(scores), 2),
-            "median": median,
+            "median": median(scores),
             "distribution": {str(v): scores.count(v) for v in range(1, 6)},
         })
     dimensions.sort(key=lambda x: (x["assessable"], x.get("mean", 99)))

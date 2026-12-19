@@ -16,6 +16,7 @@
     "check:tokens": "node scripts/check-tokens.mjs"
   },
   "dependencies": {
+    "pdfjs-dist": "^5.4.149",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "react-router-dom": "^7.14.2"

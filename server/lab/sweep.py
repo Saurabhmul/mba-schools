@@ -22,8 +22,8 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from server import config
-from server.audit import audit
 from server.jobs.registry import job_handler
+from server.lab import submission
 from server.logger import get_logger
 from server.models import Assignment, Session, db, utcnow
 
@@ -70,17 +70,8 @@ def finalise(session: Session) -> None:
     a fact the cohort report needs — it is the difference between "did not
     engage" and "still working".
     """
-    session.status = "submitted"
-    session.submitted_at = utcnow()
-    audit("lab.submitted.swept", target_type="session", target_id=session.id,
-          tenant_id=session.tenant_id, actor_kind="system",
-          meta={"turns": session.turn_count,
-                "positions": session.positions.count(),
-                "grace_hours": grace_hours(),
-                # Said plainly, because at an appeal "who ended this session"
-                # has two possible answers.
-                "finalised_by": "sweep"})
-    db.session.commit()
+    submission.finalise(session, via=submission.BY_SWEEP,
+                        meta={"grace_hours": grace_hours()})
 
 
 @job_handler(JOB_KIND)

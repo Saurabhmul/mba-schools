@@ -165,7 +165,15 @@ def create_app() -> Flask:
     from server.cohorts.routes import cohorts_bp
     app.register_blueprint(cohorts_bp)
 
-    # Evaluations and reports. Read-only until Phase 4.
+    # The school's own settings. One screen: the exam-conditions default that
+    # every case created afterwards starts from.
+    from server.institution.routes import institution_bp
+    app.register_blueprint(institution_bp)
+
+    # Evaluations and reports. The read side was built in Phase 1B; Phase 4's
+    # publish gate, override and student-facing report attach to the same
+    # blueprint, and must be imported before it is registered.
+    from server.evaluation import routes as _evaluation_routes  # noqa: F401
     from server.reports.routes import reports_bp
     app.register_blueprint(reports_bp)
 
@@ -200,9 +208,11 @@ def create_app() -> Flask:
             local_storage=not config.storage_configured(),
         )
 
-    # Importing a handler module is what registers it. Retention is the only one
-    # in Phase 1A; extraction, vision and evaluation join it in Phases 2 and 4.
+    # Importing a handler module is what registers it. Retention was the only
+    # one in Phase 1A; extraction and vision joined in Phase 2, the session
+    # sweep in Phase 3, and the reading in Phase 4.
     from server.cases import ingest, retention  # noqa: F401
+    from server.evaluation import jobs as _evaluation_jobs  # noqa: F401
     from server.lab import sweep  # noqa: F401
 
     logger.info("app created", case_key_fingerprint=key_fingerprint,

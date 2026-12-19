@@ -50,7 +50,7 @@ export default function CohortsPage() {
   return (
     <>
       <PageHeader
-        title="My cohorts"
+        title="My batches"
         lede="A cohort is the group of students a lab is assigned to."
         right={
           <button type="button" className={BTN_PRIMARY} onClick={() => setAdding((v) => !v)}>

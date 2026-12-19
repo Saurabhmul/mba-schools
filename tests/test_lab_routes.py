@@ -285,3 +285,53 @@ def test_another_students_session_is_not_found(signed_in, lab, db, tenant):
     assert signed_in.post(f"/api/student/sessions/{theirs.id}/turns",
                           json={"message": "x"}).status_code == 404
     assert signed_in.post(f"/api/student/sessions/{theirs.id}/submit").status_code == 404
+
+
+# ------------------------------------------------------- the case document
+
+@pytest.fixture()
+def stored_case(monkeypatch):
+    """The stored bytes, without R2 or a real envelope."""
+    from server.student_portal import routes as portal_routes
+    monkeypatch.setattr(portal_routes, "download_case", lambda **kw: b"%PDF-1.4 fake")
+
+
+def test_a_student_reads_their_own_case_file(signed_in, lab, stored_case):
+    r = signed_in.get(f"/api/student/sessions/{lab.id}/case-file")
+    assert r.status_code == 200
+    assert r.mimetype == "application/pdf"
+    assert r.data == b"%PDF-1.4 fake"
+
+
+def test_the_case_file_may_be_framed_by_our_own_spa(signed_in, lab, stored_case):
+    """The lab reads the ORIGINAL in the browser's own PDF viewer, which means
+    an iframe. The API's blanket ``X-Frame-Options: DENY`` blocks that, and
+    Chrome renders the block as "localhost refused to connect" -- a policy that
+    reads as a dead backend."""
+    r = signed_in.get(f"/api/student/sessions/{lab.id}/case-file")
+    assert r.headers["X-Frame-Options"] == "SAMEORIGIN"
+
+
+def test_everything_else_still_denies_framing(signed_in, lab):
+    """The exception is one streamed document, not a relaxation of the rule."""
+    r = signed_in.get(f"/api/student/sessions/{lab.id}/state")
+    assert r.headers["X-Frame-Options"] == "DENY"
+
+
+def test_the_faculty_file_route_still_refuses_a_student(signed_in, lab):
+    """Why the student route exists at all: pointing the lab pane at the
+    faculty route served a 403 that looked like a broken viewer."""
+    r = signed_in.get(f"/api/cases/{lab.assignment.case_id}/file")
+    assert r.status_code == 403
+
+
+def test_another_students_case_file_is_not_found(signed_in, lab, db, tenant, stored_case):
+    other = User(tenant_id=tenant.id, email="o2@x.ac.uk", name="Other", role=ROLE_STUDENT)
+    db.session.add(other)
+    db.session.flush()
+    theirs = Session(tenant_id=tenant.id, assignment_id=lab.assignment_id,
+                     student_user_id=other.id, guardrail_config_id=lab.guardrail_config_id)
+    db.session.add(theirs)
+    db.session.commit()
+
+    assert signed_in.get(f"/api/student/sessions/{theirs.id}/case-file").status_code == 404

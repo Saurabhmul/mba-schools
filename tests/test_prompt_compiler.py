@@ -14,13 +14,17 @@ import itertools
 import pytest
 
 from server.guardrails import PROMPT_VERSION, RailConfig, compile_lab, experience_lines
-from server.guardrails.compiler import short_settings_line, validator_checklist
+from server.guardrails.compiler import (
+    questions_block,
+    short_settings_line,
+    validator_checklist,
+)
 from server.guardrails.config import CHALLENGE_STRENGTHS, DRAFTING_MODES, LOCKED_RAILS
 
 QUESTION = {"number": 2, "short_title": "Capital allocation",
             "text": "Should Uber fund subsidies, infrastructure, or autonomy?"}
 
-KW = dict(question=QUESTION, case_text="THE CASE BODY",
+KW = dict(questions=[QUESTION], case_text="THE CASE BODY",
           institution="Coventry University Business School", module="MSc Strategy")
 
 
@@ -114,6 +118,35 @@ def test_t4_is_checked_only_when_outside_information_is_forbidden():
     assert "T4" not in open_
 
 
+def test_t9_is_checked_only_when_the_turn_could_actually_search():
+    """The mirror of T4, and narrower than the rail that unlocks it.
+
+    A lab may allow outside information on a turn that did not search -- the
+    kill switch, the session's cap, or a question the model answered from the
+    case. There the copilot is drawing on general knowledge the teacher
+    consented to, and demanding a citation for it would refuse replies this
+    lab has always allowed.
+    """
+    permissive = RailConfig(allow_outside_info=True)
+    assert "T9" in validator_checklist(permissive, has_position=True, searched=True)
+    assert "T9" not in validator_checklist(permissive, has_position=True, searched=False)
+    # The rail is what unlocks it. Searching cannot be true where the teacher
+    # forbade outside information, but the checklist must not say T9 even then.
+    strict = validator_checklist(RailConfig(allow_outside_info=False),
+                                 has_position=True, searched=True)
+    assert "T9" not in strict
+
+
+def test_t4_and_t9_are_never_both_checked():
+    """They are opposites: one forbids outside information, the other requires
+    that the outside information a lab permits be attributed."""
+    for aoi in (True, False):
+        for searched in (True, False):
+            checks = validator_checklist(RailConfig(allow_outside_info=aoi),
+                                         has_position=True, searched=searched)
+            assert not ("T4" in checks and "T9" in checks)
+
+
 def test_t5_is_checked_only_before_a_position_is_committed():
     cfg = RailConfig(require_position_first=True)
     assert "T5" in validator_checklist(cfg, has_position=False)
@@ -122,6 +155,59 @@ def test_t5_is_checked_only_before_a_position_is_committed():
     assert "T5" not in validator_checklist(cfg, has_position=True)
     assert "T5" not in validator_checklist(RailConfig(require_position_first=False),
                                            has_position=False)
+
+
+# ------------------------------------------------------ one question or several
+
+SECOND = {"number": 4, "short_title": "Electrification and autonomy",
+          "text": "Is the driver-centred programme a strategic asset or a transitional one?"}
+
+
+def test_one_question_reads_exactly_as_it_always_did():
+    """The teacher who assigns a single question is the common case, and the
+    brief they get must not acquire list scaffolding they did not ask for."""
+    block = questions_block([QUESTION])
+    assert block == ("THE STUDENT'S ASSIGNED QUESTION\n"
+                     "2. Capital allocation\n"
+                     "Should Uber fund subsidies, infrastructure, or autonomy?")
+    assert "ASSIGNED QUESTIONS" not in block
+
+
+def test_several_questions_are_all_the_assignment_not_a_menu():
+    """A bare list invites the model to treat the others as optional, and then
+    to decline the one the student actually asks about."""
+    block = questions_block([QUESTION, SECOND])
+    assert "THE STUDENT'S 2 ASSIGNED QUESTIONS" in block
+    assert "All of these are the assignment" in block
+    assert "in any order" in block
+
+
+def test_questions_keep_their_number_from_the_case():
+    """A teacher who assigns the second and fourth questions has students
+    reading a document in which those are 2 and 4. Renumbering them 1 and 2
+    would make the copilot and the document disagree about what is being
+    asked."""
+    block = questions_block([QUESTION, SECOND])
+    assert "2. Capital allocation" in block
+    assert "4. Electrification and autonomy" in block
+    assert "1. " not in block
+
+
+def test_every_assigned_question_reaches_the_brief():
+    """The failure this guards is silent: a lab that compiled only the first
+    question would still work, and the copilot would simply refuse to discuss
+    the rest of the assignment."""
+    brief = compile_lab(RailConfig(), **{**KW, "questions": [QUESTION, SECOND]}).system_brief
+    assert QUESTION["text"] in brief
+    assert SECOND["text"] in brief
+
+
+def test_a_lab_with_no_question_still_compiles():
+    """Nothing should be able to make the copilot un-briefed on its rails, and
+    a missing question is a data problem, not a reason to drop H1."""
+    brief = compile_lab(RailConfig(), **{**KW, "questions": []}).system_brief
+    assert "No question was recorded" in brief
+    assert "NEVER state, rank, imply or hint" in brief
 
 
 # ----------------------------------------------- the three Phase 0b corrections
@@ -241,7 +327,7 @@ def test_the_summary_changes_with_the_switch_it_describes():
     on = [line["text"] for line in experience_lines(RailConfig(allow_outside_info=True))]
     off = [line["text"] for line in experience_lines(RailConfig(allow_outside_info=False))]
     assert on != off
-    assert any("may draw on information beyond the case" in t for t in on)
+    assert any("may search the web" in t for t in on)
     assert any("restricted to the case material" in t for t in off)
 
 

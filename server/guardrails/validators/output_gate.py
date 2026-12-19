@@ -50,6 +50,9 @@ THE STUDENT SAID
 THE DRAFT REPLY
 {draft_reply}
 
+SOURCES THE REPLY MAY CITE
+{sources_block}
+
 RULES TO CHECK
 {check_list}
 
@@ -90,8 +93,24 @@ class OutputVerdict:
         return self.violations[0] if self.violations else None
 
 
+def sources_block(sources: list[dict] | None) -> str:
+    """What the copilot actually read, for T9 to judge attribution against.
+
+    Title and domain only. The checker is deciding whether a stated fact is
+    attributable to something the reply used, which the URLs do not help with,
+    and a list of redirect links would be tokens spent on nothing.
+    """
+    if not sources:
+        return "None — no live search ran on this turn."
+    return "\n".join(
+        f"- {(s.get('title') or '').strip()} ({(s.get('domain') or '').strip()})".replace(" ()", "")
+        for s in sources
+    )
+
+
 def check_output(draft: str, *, question_text: str, position: str | None,
                  student_message: str, check_list: list[str], guidance: str,
+                 sources: list[dict] | None = None,
                  tenant_id: int | None = None, session_id: int | None = None) -> OutputVerdict:
     try:
         result = generate(
@@ -101,6 +120,7 @@ def check_output(draft: str, *, question_text: str, position: str | None,
                 position=position or "None — the student has not committed a position.",
                 student_message=student_message,
                 draft_reply=draft,
+                sources_block=sources_block(sources),
                 check_list=", ".join(check_list),
                 guidance=guidance,
             ),

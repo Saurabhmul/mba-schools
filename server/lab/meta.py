@@ -20,7 +20,7 @@ MOVES = (
     "declined_recommendation", "declined_drafting", "declined_external",
     "critiqued_draft", "probed", "redirected",
 )
-RAIL_IDS = ("H1", "H2", "H3", "T1", "T2", "T4", "T5", "T6", "T8")
+RAIL_IDS = ("H1", "H2", "H3", "T1", "T2", "T4", "T5", "T6", "T8", "T9")
 
 # Tolerant of leading whitespace and of the model wrapping the line in a fence.
 _META_RE = re.compile(r"^[ \t>`]*###META[ \t]*(\{.*\})[ \t`]*$", re.MULTILINE)

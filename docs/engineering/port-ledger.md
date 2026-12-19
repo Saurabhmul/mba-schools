@@ -261,3 +261,79 @@ submit is what freezes them into the record of assessment. Keep the seam in the 
 **Also worth copying, from the same note:** the save dialog sends the computed duration as a
 **quote that the server refuses on mismatch**, rather than trusting it. Any value the client
 computes and the server depends on should travel that way.
+
+---
+
+## Exam conditions — ported 2026-11-26
+
+A professor asked what stops a student opening ChatGPT in another tab.
+acharya-ai had already answered it for online exams, so this is a port rather
+than a design.
+
+| What | Verdict | Source → target |
+|---|---|---|
+| The rules and every student-facing string | **Copy verbatim**, wording adapted | `frontend/src/pages/student/integrity.js` → `frontend/src/lib/integrity.js` |
+| Edge detection and reporting | **Copy verbatim** bar the body shape | `frontend/src/pages/student/useIntegrityEvents.js` → `frontend/src/lib/useIntegrityEvents.js` — this repo's `apiFetch` takes an object, so the `JSON.stringify` and the `headers?.()` indirection go |
+| The DOM layer | **Copy and adapt** | `OnlineTestSitting.jsx:412-532` → `frontend/src/pages/student/useLabProctoring.js`, lifted into a hook rather than left inline |
+| Thresholds and verdicts | **Copy verbatim**, one rule changed | `server/online_test/integrity.py` → `server/lab/integrity.py` |
+| The departure log | **Copy and adapt** | `server/online_test/integrity_log.py` → `server/lab/integrity_log.py` |
+| The reporting endpoint | **Copy and adapt** | `server/student_portal/routes.py:771-860` → `POST /api/student/sessions/<id>/integrity` |
+| The settings storage | **Skip** | acharya-ai keeps them in a tenant JSONB section. Here they are two booleans on `assignments` — see below |
+
+### The four rules worth keeping, which are the whole design
+
+1. **The server owns the count.** The browser reports only that it left and
+   that it came back; every other number is the server's, read back from the
+   database on each event.
+2. **One departure is one row**, with a partial unique index on open
+   departures making that a property of the database rather than a promise
+   from a client we do not control.
+3. **Fail safe, fail quiet.** Both switches default off, auto-submit cannot be
+   on without recording (validator *and* two CHECK constraints), a refused
+   fullscreen request does not block the student, and a failed report is
+   swallowed.
+4. **Blocks are spoken.** A silent `preventDefault` reads as a broken page.
+
+### Four places this deliberately differs
+
+**A fullscreen exit waits the same two seconds as a focus loss.** There it
+counts instantly, because "a key was pressed, so it was deliberate" — which
+holds in an invigilated hall. Here a session runs for ninety minutes, so
+fullscreen gets dropped by notifications and screen locks, and the case pane
+has its own reading view that students expect to leave with Escape. The
+Escape habit is removed separately by taking that affordance off the overlay
+while armed; this rule is the backstop for the blips. The departure is
+recorded either way — only `counted` changes.
+
+**Only paste and right-click are blocked.** acharya-ai also blocks copy and
+cut, which costs nothing when every answer is a letter or a number. This lab
+is three text boxes a student writes in, and the case is a canvas with no text
+layer, so blocking them would take something real and gain nothing. Paste is
+the one that matters: it is the only defence the authorship record has.
+
+**The settings are frozen onto the SESSION, not the assignment.** acharya-ai
+freezes onto the sitting and can safely re-freeze while `now < opens_at`,
+because no seats exist yet. A lab's window can be days long, students start
+throughout it, and `publish_lab` has no session gate and is re-runnable to
+move that window — so there is no moment after publish when nobody is working.
+Session start is the only honest freeze point, and the precedent is already
+there in `guardrail_config_id`.
+
+**`client_platform` is on the departure, not the session.** A seat is one
+sitting at one machine; a lab session can legitimately begin on an iPad and
+finish on a laptop. Freezing it at session start would auto-submit a student
+on the phone they picked up — the exact harm the desktop-only rule exists to
+prevent.
+
+### Two things found while porting, worth knowing
+
+`useApi` blanked `data` on any failed reload, contradicting its own docstring.
+In an armed lab that unmounts the shell, and unmounting the fullscreen element
+*is* leaving fullscreen — so a dropped poll would have handed the student a
+warning they did not earn. A dropped request now keeps what is on screen; a
+refusal still replaces it.
+
+The student's position box was component state and was never saved. The
+timeout sweep, a closed tab and now a third strike each threw it away in
+silence. It is persisted as `sessions.position_draft`, which fixes a bug that
+predates this work and is a precondition of auto-submitting anybody.

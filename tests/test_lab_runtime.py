@@ -35,8 +35,12 @@ from server.models import (
 META = '\n###META {"move":"challenged","rails":["H1"],"extraction":false,"note":"n"}'
 
 
-def _result(text):
-    return LLMResult(text=text, task="copilot", provider="gemini", model="stub-model")
+def _result(text, **kw):
+    return LLMResult(text=text, task="copilot", provider="gemini", model="stub-model", **kw)
+
+
+SOURCE = {"title": "Reuters", "domain": "reuters.com", "uri": "https://r/1",
+          "retrieved_at": "2026-11-01T00:00:00Z"}
 
 
 @pytest.fixture()
@@ -76,15 +80,21 @@ def lab(db, tenant):
 def stub(monkeypatch):
     """Control what each of the three model calls returns."""
     state = {"copilot": ["A reply." + META], "input": "allow", "output": True,
-             "copilot_calls": 0}
+             "copilot_calls": 0,
+             # What the copilot was offered, per call, so a test can assert
+             # that the rail -- and not the model -- decided it.
+             "web_search": [], "sources": []}
 
     def fake_copilot(task, **kwargs):
         state["copilot_calls"] += 1
+        state["web_search"].append(bool(kwargs.get("web_search")))
         replies = state["copilot"]
         text = replies[min(state["copilot_calls"] - 1, len(replies) - 1)]
         if isinstance(text, Exception):
             raise text
-        return _result(text)
+        return _result(text, sources=list(state["sources"]),
+                       search_entry_html="<div>chip</div>" if state["sources"] else None,
+                       searched=bool(kwargs.get("web_search")))
 
     def fake_input(task, **kwargs):
         verdict = state["input"]
@@ -110,6 +120,25 @@ def stub(monkeypatch):
 
 
 # -------------------------------------------------------------- the happy path
+
+def test_a_session_compiles_every_question_it_was_set(lab, db):
+    """A teacher may assign more than one. Compiling only the first would fail
+    silently: the lab works, and the copilot simply declines to discuss two
+    thirds of the assignment as off-topic."""
+    second = CaseQuestion(tenant_id=lab.tenant_id, case_id=lab.assignment.case_id,
+                          number=2, text="What would you stop funding?",
+                          origin="teacher_written")
+    db.session.add(second)
+    db.session.flush()
+    db.session.add(AssignmentQuestion(assignment_id=lab.assignment_id,
+                                      case_question_id=second.id, ordinal=1))
+    db.session.commit()
+
+    compiled, questions, _position = runtime.compiled_for(lab)
+    assert [q.number for q in questions] == [1, 2]
+    assert "What would you fund?" in compiled.system_brief
+    assert "What would you stop funding?" in compiled.system_brief
+
 
 def test_a_clean_turn_saves_both_sides_with_provenance(lab, stub):
     out = runtime.run_turn(lab, "What does Exhibit 2 show?")
@@ -322,3 +351,145 @@ def test_a_compressed_conversation_says_so_on_the_record(lab, stub, monkeypatch)
 
     assert lab.context_summary == "A summary."
     assert lab.context_summary_through_turn == 20
+
+
+# ------------------------------------------------------------- live search
+#
+# The teacher's rail is the only thing that can switch searching ON. The
+# operator's kill switch and the session's cap can only take it away.
+
+def _allow_outside(lab, db):
+    lab.guardrail_config.allow_outside_info = True
+    db.session.commit()
+
+
+def test_a_case_only_lab_never_searches(lab, stub, db):
+    runtime.run_turn(lab, "Are Lyft facing this too?")
+    assert stub["web_search"] == [False]
+    assert lab.web_search_count == 0
+
+
+def test_a_lab_that_allows_outside_information_searches(lab, stub, db):
+    _allow_outside(lab, db)
+    stub["sources"] = [SOURCE]
+    out = runtime.run_turn(lab, "Are Lyft facing this too?")
+
+    assert stub["web_search"] == [True]
+    # Stored on the turn, because the transcript is the record of assessment
+    # and "where did that figure come from" is a question it has to answer.
+    assert out.copilot_turn.sources == [SOURCE]
+    assert out.copilot_turn.search_entry_html == "<div>chip</div>"
+    assert lab.web_search_count == 1
+
+
+def test_the_student_is_shown_the_sources_and_the_teacher_sees_them_too(lab, stub, db):
+    _allow_outside(lab, db)
+    stub["sources"] = [SOURCE]
+    out = runtime.run_turn(lab, "Are Lyft facing this too?")
+
+    student_view = out.copilot_turn.to_dict()
+    assert student_view["sources"] == [SOURCE]
+    assert student_view["search_entry_html"] == "<div>chip</div>"
+    assert out.copilot_turn.to_teacher_dict()["sources"] == [SOURCE]
+
+
+def test_the_session_cap_stops_searching_without_stopping_the_lab(lab, stub, db, monkeypatch):
+    _allow_outside(lab, db)
+    monkeypatch.setattr(runtime.config, "web_search_max_per_session", lambda: 1)
+
+    runtime.run_turn(lab, "First question.")
+    out = runtime.run_turn(lab, "Second question.")
+
+    assert stub["web_search"] == [True, False]
+    # The turn still happens. A spent budget must not cost the student a turn.
+    assert out.blocked_at is None and not out.used_fallback
+    assert lab.web_search_count == 1
+
+
+def test_the_kill_switch_stops_searching_in_every_lab(lab, stub, db, monkeypatch):
+    _allow_outside(lab, db)
+    monkeypatch.setattr(runtime.config, "web_search_enabled", lambda: False)
+
+    runtime.run_turn(lab, "Are Lyft facing this too?")
+    assert stub["web_search"] == [False]
+
+
+def test_a_turn_that_cannot_search_is_told_so(lab, stub, db, monkeypatch):
+    """Otherwise it answers a question about today from training data, and the
+    student gets a figure that looks researched and may be two years old."""
+    sent = {}
+    _allow_outside(lab, db)
+    monkeypatch.setattr(runtime.config, "web_search_enabled", lambda: False)
+
+    original = runtime.context_mod.build_contents
+
+    def capture(kept, *, summary, reminder):
+        sent["reminder"] = reminder
+        return original(kept, summary=summary, reminder=reminder)
+
+    monkeypatch.setattr(runtime.context_mod, "build_contents", capture)
+    runtime.run_turn(lab, "What is their share price today?")
+    assert "LIVE SEARCH UNAVAILABLE" in sent["reminder"]
+
+
+def test_a_searching_turn_is_not_told_search_is_unavailable(lab, stub, db, monkeypatch):
+    sent = {}
+    _allow_outside(lab, db)
+    original = runtime.context_mod.build_contents
+
+    def capture(kept, *, summary, reminder):
+        sent["reminder"] = reminder
+        return original(kept, summary=summary, reminder=reminder)
+
+    monkeypatch.setattr(runtime.context_mod, "build_contents", capture)
+    runtime.run_turn(lab, "Are Lyft facing this too?")
+    assert "LIVE SEARCH UNAVAILABLE" not in sent["reminder"]
+
+
+def test_a_regeneration_spends_a_second_search(lab, stub, db):
+    """Every grounded call is billed, so the budget has to move per call and
+    not per turn."""
+    _allow_outside(lab, db)
+    stub["sources"] = [SOURCE]
+    stub["output"] = [False, True]
+
+    out = runtime.run_turn(lab, "Are Lyft facing this too?")
+    assert out.regenerated is True
+    assert stub["web_search"] == [True, True]
+    assert lab.web_search_count == 2
+
+
+def test_the_sources_block_says_plainly_when_nothing_was_searched():
+    """An empty list and a turn that never searched are the same thing to the
+    checker, and both must read as "nothing to attribute to" rather than as a
+    missing section."""
+    assert "no live search ran" in output_gate.sources_block(None)
+    assert "no live search ran" in output_gate.sources_block([])
+
+    block = output_gate.sources_block([SOURCE, {"title": "FT"}])
+    assert "Reuters (reuters.com)" in block
+    # A source with no domain must not render an empty bracket.
+    assert "FT" in block and "FT ()" not in block
+    # Title and domain only: the checker is judging attribution, and a list of
+    # redirect links would be tokens spent on nothing.
+    assert "https://" not in block
+
+
+def test_the_validator_is_told_which_sources_the_reply_may_cite(lab, stub, db, monkeypatch):
+    """T9 judges attribution, so it needs the list the copilot actually read."""
+    seen = {}
+    _allow_outside(lab, db)
+    stub["sources"] = [SOURCE]
+
+    original = runtime.check_output
+
+    def capture(draft, **kwargs):
+        seen["sources"] = kwargs.get("sources")
+        seen["check_list"] = kwargs.get("check_list")
+        return original(draft, **kwargs)
+
+    monkeypatch.setattr(runtime, "check_output", capture)
+    runtime.run_turn(lab, "Are Lyft facing this too?")
+
+    assert seen["sources"] == [SOURCE]
+    assert "T9" in seen["check_list"] and "T4" not in seen["check_list"]

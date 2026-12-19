@@ -132,3 +132,33 @@ def test_the_database_refuses_a_half_written_claim(db, tenant):
     with pytest.raises(IntegrityError):
         db.session.commit()
     db.session.rollback()
+
+
+def test_the_stale_window_outlasts_the_longest_model_call():
+    """A worker inside one blocking model call writes no checkpoint, and
+    ``checkpoint()`` is the heartbeat. So a stale window shorter than the
+    longest route deadline reaps a job that is working perfectly well -- and
+    ``run_case_ingestion`` then restarts from scratch, deleting and re-uploading
+    every page and making a second paid call over the same document, while the
+    first is still running and still writing to the same rows.
+
+    Derived rather than written down, so adding a route with a longer budget
+    cannot silently reintroduce it. Needs no database: it is arithmetic over
+    two config modules.
+    """
+    from server import config
+    from server.llm.models_config import ROUTES
+
+    longest = max((route.deadline_seconds or 0) for route in ROUTES.values())
+    assert config.job_heartbeat_stale_seconds() > longest
+
+
+def test_an_explicit_stale_window_cannot_go_below_that_floor(monkeypatch):
+    """The env var raises the window; it must not be able to lower it past the
+    point where the reaper starts eating live work."""
+    from server import config
+    from server.llm.models_config import ROUTES
+
+    monkeypatch.setenv("JOB_HEARTBEAT_STALE_SECONDS", "30")
+    longest = max((route.deadline_seconds or 0) for route in ROUTES.values())
+    assert config.job_heartbeat_stale_seconds() > longest

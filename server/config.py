@@ -135,10 +135,38 @@ def job_worker_count(kind: str, default: int = 1) -> int:
     return _int_env(f"JOB_WORKER_COUNT_{kind.upper()}", default)
 
 
+def _longest_model_call_seconds() -> int:
+    """The longest a single model call may legitimately block a worker.
+
+    Imported late: this module is the bottom of the import graph and has no
+    business depending on the LLM package at module scope.
+    """
+    try:
+        from server.llm.models_config import ROUTES
+        longest = max((r.deadline_seconds or 0) for r in ROUTES.values())
+    except Exception:  # noqa: BLE001 - a config lookup must never fail a boot
+        longest = 600
+    return longest + 5  # the router's own _CAP_GRACE_SECONDS on top of the budget
+
+
 def job_heartbeat_stale_seconds() -> int:
     """How long a claimed job may go without a heartbeat before the reaper
-    treats it as abandoned and makes it runnable again."""
-    return _int_env("JOB_HEARTBEAT_STALE_SECONDS", 300)
+    treats it as abandoned and makes it runnable again.
+
+    **Never shorter than the longest single model call**, and that floor is
+    derived rather than written down so it cannot drift when a route's budget
+    changes. A worker inside one blocking call writes no checkpoint, and
+    ``checkpoint()`` is the heartbeat -- so a window below that deadline reaps
+    a job that is working perfectly well. The damage is not a stalled screen:
+    ``run_case_ingestion`` restarts from scratch, deleting and re-uploading
+    every page and making a second paid model call over the same document,
+    while the first is still running and still writing to the same rows.
+
+    The cost of the floor is that a genuinely dead worker stays invisible for
+    longer. That is the right trade: a late reap is a delay, an early one
+    corrupts a parse.
+    """
+    return max(_int_env("JOB_HEARTBEAT_STALE_SECONDS", 300), _longest_model_call_seconds())
 
 
 def job_poll_seconds() -> int:
@@ -196,7 +224,43 @@ def gemini_request_timeout_seconds() -> int:
     return _int_env("GEMINI_REQUEST_TIMEOUT_SECONDS", 120)
 
 
+# --- live web search -----------------------------------------------------
+# Only ever reachable where the teacher set "information beyond the case".
+# These two are the operator's controls on top of that, and neither can turn
+# search ON in a lab whose rail is off.
+
+def web_search_enabled() -> bool:
+    """The kill switch. Grounding is billed per request, so a billing surprise
+    or a provider incident has to be stoppable without shipping code."""
+    return _bool_env("WEB_SEARCH_ENABLED", True)
+
+
+def web_search_max_per_session() -> int:
+    """How many turns in one session may search. Past it the copilot keeps
+    working from the case and says live search is spent, rather than asserting
+    a current figure it cannot source."""
+    return _int_env("WEB_SEARCH_MAX_PER_SESSION", 20)
+
+
 # --- CORS ----------------------------------------------------------------
 
 def frontend_origins_raw() -> str | None:
     return os.getenv("FRONTEND_URL")
+
+
+# --- exam conditions -----------------------------------------------------
+# Only ever reachable where the teacher switched recording on for a lab. This
+# is the operator's control on top of that, and it cannot turn proctoring ON
+# in a lab whose switch is off.
+
+def proctoring_enabled() -> bool:
+    """The kill switch for fullscreen, departure recording and auto-submit.
+
+    A feature that watches students and can end their session needs to be
+    stoppable without shipping code -- a privacy question raised by one
+    university should not wait for a deploy. Read when a session starts rather
+    than when a departure is judged: turning this off stops new sessions being
+    recorded, and deliberately does not change the rules under sessions already
+    under way.
+    """
+    return _bool_env("PROCTORING_ENABLED", True)

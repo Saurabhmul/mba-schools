@@ -38,3 +38,30 @@ export function renderHook(useHook, initialProps) {
     },
   }
 }
+
+/** The same, for a component rather than a hook.
+ *
+ * Returns the host node, so a test asserts on what is actually in the DOM.
+ * ``act`` is exposed because an event handler that awaits (a clipboard write,
+ * say) settles after the click returns, and the test has to flush it.
+ */
+export function renderComponent(element) {
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  act(() => root.render(element))
+
+  return {
+    host,
+    async flush(fn) {
+      await act(async () => {
+        if (fn) fn()
+        await Promise.resolve()
+      })
+    },
+    unmount() {
+      act(() => root.unmount())
+      host.remove()
+    },
+  }
+}

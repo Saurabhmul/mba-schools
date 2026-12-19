@@ -88,6 +88,14 @@ services:
       - path: /*
         name: Referrer-Policy
         value: strict-origin-when-cross-origin
+      # A grounded copilot reply displays Google's Search Suggestions chip,
+      # which is provider-supplied markup injected into the page. Checked
+      # against a real grounded response: it is an inline <style> block and an
+      # inline SVG, with no script and no external image, so `style-src
+      # 'unsafe-inline'` below is the only directive it needs and no host had
+      # to be added. `script-src 'self'` is what makes injecting that markup
+      # safe -- any <script> a future version of it carried would not run.
+      #
       # REPORT-ONLY first, deliberately. A directive that misses a host the app
       # actually uses does not degrade anything -- it blanks the screen for
       # every university at once. Flip to Content-Security-Policy, same value,

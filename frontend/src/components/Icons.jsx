@@ -35,11 +35,25 @@ export function Icon({ name, className = 'h-4 w-4' }) {
         <path d="M8 10V7a4 4 0 0 1 8 0v3" />
       </>
     ),
+    copy: (
+      <>
+        <rect x="9" y="9" width="11" height="11" rx="2" />
+        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
+      </>
+    ),
     chevron: <path d="m9 6 6 6-6 6" />,
+    search: (
+      <>
+        <circle cx="11" cy="11" r="7" />
+        <path d="m20 20-3.5-3.5" />
+      </>
+    ),
     chevronDown: <path d="m6 9 6 6 6-6" />,
     tick: <path d="M5 13l4 4L19 7" />,
     cross: <path d="M6 6l12 12M18 6L6 18" />,
     download: <path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16" />,
+    // Filled on purpose: a stop control reads as a solid square, not an outline.
+    stop: <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" />,
     signOut: <path d="M15 17l5-5-5-5M20 12H9M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6" />,
     doc: (
       <>
@@ -47,6 +61,8 @@ export function Icon({ name, className = 'h-4 w-4' }) {
         <path d="M14 3v5h5" />
       </>
     ),
+    expand: <path d="M9 4H4v5M4 4l6 6M15 20h5v-5M20 20l-6-6" />,
+    shrink: <path d="M4 9h5V4M4 4l5 5M20 15h-5v5M20 20l-5-5" />,
   }
   return (
     <svg {...base} className={className} aria-hidden="true">

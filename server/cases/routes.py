@@ -37,8 +37,10 @@ from server.models import (
     Job,
     Tenant,
     db,
+    iso_utc,
     utcnow,
 )
+from server.security_headers import allow_same_origin_framing
 from server.storage import build_tenant_object_key, download_case, upload_case
 from server.storage.keys import NS_CASE
 from server.tenancy import current_tenant_id_or_403, load_tenant_scoped, scope_to_tenant
@@ -164,8 +166,12 @@ def get_case(case_id: int):
         pages=[{"page_number": p.page_number,
                 "characters": len(p.text or ""),
                 "has_image": bool(p.image_storage_key)} for p in pages],
+        # started_at is the worker's claim time, not the upload's: the flow is
+        # resumable, so "24s elapsed" has to mean the parse's own age rather
+        # than how long this browser tab has been open.
         job={"status": job.status, "error": job.error,
-             "checkpoint": job.checkpoint, "notes": (job.result or {}).get("notes", [])}
+             "checkpoint": job.checkpoint, "started_at": iso_utc(job.started_at),
+             "notes": (job.result or {}).get("notes", [])}
         if job else None,
     )
 
@@ -223,8 +229,8 @@ def original_file(case_id: int):
         return jsonify(error="unavailable"), 503
     mimetype = ("application/pdf" if case.source_format == "pdf"
                 else "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-    return send_file(BytesIO(blob), mimetype=mimetype,
-                     download_name=case.original_filename)
+    return allow_same_origin_framing(
+        send_file(BytesIO(blob), mimetype=mimetype, download_name=case.original_filename))
 
 
 @cases_bp.post("/<int:case_id>/retry")

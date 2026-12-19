@@ -27,3 +27,23 @@ def security_response_headers(is_secure: bool) -> dict[str, str]:
     if is_secure:
         headers["Strict-Transport-Security"] = HSTS
     return headers
+
+
+def allow_same_origin_framing(response):
+    """Let one response be framed by our own SPA.
+
+    ``BASE_HEADERS`` denies framing outright because the API is almost entirely
+    JSON, and JSON in a frame is only ever an attack. The exception is a
+    streamed case document: the student reads the ORIGINAL in the browser's own
+    PDF viewer, which means an iframe, which means the blanket ``DENY`` blocks
+    it. Chrome renders that block as "localhost refused to connect", so it reads
+    as a dead backend rather than a policy -- an hour of debugging the first
+    time, and the reason this exception is a named function and not an inline
+    header assignment.
+
+    ``SAMEORIGIN`` is safe here: the SPA and the API share an origin in
+    development (the Vite proxy) and in production (one registrable domain,
+    which the ``SameSite=Lax`` session cookie already requires).
+    """
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    return response

@@ -44,11 +44,31 @@ def _normalise_email(raw) -> str:
     return (raw or "").strip().lower()
 
 
+def _submitted_password(raw) -> str:
+    """The password as typed, with surrounding whitespace dropped.
+
+    A student's password is **read off a module leader's screen and pasted**,
+    and a selection dragged over the credential on "My students" picks up a
+    trailing space about as often as it does not. The sign-in path cannot tell
+    that apart from a wrong password, so the student sees "that email and
+    password do not match an account" for a password that is in fact correct,
+    and the module leader has nothing to look at.
+
+    Stripping here takes nothing away, because no password this product accepts
+    can have whitespace at either end: an issued one comes from
+    ``_ALPHABET``, which has no space in it, and a chosen one is refused by
+    ``validate_password_strength`` with "Remove the space at the start or end."
+    Whitespace *inside* a password is left alone -- that is a password, not a
+    paste artefact.
+    """
+    return (raw or "").strip()
+
+
 @auth_bp.post("/login")
 def login():
     body = request.get_json(silent=True) or {}
     email = _normalise_email(body.get("email"))
-    password = body.get("password") or ""
+    password = _submitted_password(body.get("password"))
     ip = throttle.client_ip() or ""
 
     if not email or not password:
@@ -116,7 +136,7 @@ def change_password():
     """
     user = current_user()
     body = request.get_json(silent=True) or {}
-    current = body.get("current_password") or ""
+    current = _submitted_password(body.get("current_password"))
     new = body.get("new_password") or ""
 
     if throttle.is_throttled("pwchange", str(user.id)):

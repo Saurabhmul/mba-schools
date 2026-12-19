@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 from server.cases.extract import (
     ExtractedPage,
@@ -94,3 +95,29 @@ def test_a_docx_is_one_page_and_says_why():
     extraction = extract_docx(_docx_with_table())
     assert extraction.page_count == 1
     assert any("no fixed pages" in n for n in extraction.notes)
+
+
+def test_the_structure_prompt_asks_for_nothing_we_throw_away():
+    """Every key the model is asked for costs output tokens, and output tokens
+    are the wall clock of the longest step in the parse.
+
+    `sections: [{heading, text, page}]` used to sit in this prompt under the
+    "copy text verbatim" rule, so the model wrote the entire case back out --
+    and nothing read it. On the 17-page Uber case that was 100.7s against 39.1s
+    without, for output that went straight in the bin. The guard is here rather
+    than in a comment because the cost is invisible at the call site: the key
+    reads as free, and only a stopwatch shows otherwise.
+    """
+    from server.cases.structure import STRUCTURE_PROMPT
+
+    # What ingest and the review screen actually consume.
+    consumed = {"title", "subtitle", "summary", "topics",
+                "exhibits", "questions", "questions_found", "notes"}
+    # The JSON shape sits between the first "{" after "this shape:" and its
+    # closing brace; the keys asked for are the quoted names at its top level.
+    shape = STRUCTURE_PROMPT.split("this shape:", 1)[1]
+    shape = shape[shape.index("{"):shape.index("\n}") + 2]
+    asked = set(re.findall(r'^\s{2}"(\w+)"\s*:', shape, re.M))
+
+    assert asked, "the prompt's JSON shape moved; this guard needs updating"
+    assert asked <= consumed, f"the prompt asks for keys nothing reads: {asked - consumed}"

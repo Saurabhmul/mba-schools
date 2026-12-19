@@ -10,6 +10,14 @@ meet.
 **A password-protected PDF is detected and named.** The modules document lists
 it first among what can go wrong, and "parse failed" is a useless thing to tell
 a professor holding a file that opens fine on their laptop.
+
+**A PDF is the only format taken.** A Word file has no pages until something
+lays it out, so it arrives as a single page with no images to look at: no real
+page numbers to cite, and no vision pass over an exhibit that is a picture
+rather than a table. Exporting to PDF takes one menu item and is the difference
+between an exhibit being read and being lost, so the refusal happens here
+rather than halfway through a parse. Cases uploaded as Word before this still
+open and still re-parse; only new uploads are held to PDF.
 """
 from __future__ import annotations
 
@@ -18,11 +26,10 @@ from dataclasses import dataclass
 from server import config
 
 PDF = "pdf"
-DOCX = "docx"
 
-# The first bytes of each. A DOCX is a ZIP, so its magic is PK\x03\x04 -- which
-# is why the check below confirms the zip actually contains Word's own parts
-# rather than trusting any zip that arrives named .docx.
+# A PDF announces itself in its first bytes. A Word file is a ZIP, so its magic
+# is PK\x03\x04 -- the check below opens the zip and looks for Word's own parts,
+# because naming the format is what makes the refusal actionable.
 _PDF_MAGIC = b"%PDF-"
 _ZIP_MAGIC = b"PK\x03\x04"
 
@@ -45,7 +52,9 @@ def detect_format(blob: bytes, filename: str) -> tuple[str | None, UploadProblem
 
     if blob.startswith(_ZIP_MAGIC):
         # A .docx is a zip containing word/document.xml. A .pptx or an ordinary
-        # archive is also a zip, and would otherwise sail through.
+        # archive is also a zip, and would otherwise sail through. Telling the
+        # two apart costs one zip listing and buys a refusal that says which
+        # menu item to use.
         import io
         import zipfile
         try:
@@ -56,18 +65,22 @@ def detect_format(blob: bytes, filename: str) -> tuple[str | None, UploadProblem
                 "unreadable", "That file could not be opened. It may have been damaged in transit."
             )
         if "word/document.xml" in names:
-            return DOCX, None
+            return None, UploadProblem(
+                "word_document",
+                "That is a Word document, and this lab takes a PDF. In Word, use File › Save "
+                "As (or Export) and choose PDF, then upload that — it also keeps the page "
+                "numbers your students will cite, and lets the exhibits be read as pictures.",
+            )
         return None, UploadProblem(
             "wrong_office_format",
-            "That looks like an Office file, but not a Word document. Upload the case as a PDF "
-            "or a Word .docx file.",
+            "That looks like an Office file, but not a case document. Upload the case as a PDF.",
         )
 
     pretty = filename.rsplit(".", 1)[-1].lower() if "." in filename else "file"
     return None, UploadProblem(
         "unsupported_type",
-        f"This lab takes a PDF or a Word .docx file. That one is a .{pretty} whatever it is "
-        "named — the check reads the file itself, not its extension.",
+        f"This lab takes a PDF. That one is a .{pretty} whatever it is named — the check "
+        "reads the file itself, not its extension.",
     )
 
 
@@ -133,9 +146,8 @@ def validate(blob: bytes, filename: str) -> tuple[str | None, UploadProblem | No
     if problem:
         return None, problem
 
-    if source_format == PDF:
-        problem = check_pdf_readable(blob)
-        if problem:
-            return None, problem
+    problem = check_pdf_readable(blob)
+    if problem:
+        return None, problem
 
     return source_format, None

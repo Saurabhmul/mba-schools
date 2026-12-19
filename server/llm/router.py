@@ -41,7 +41,9 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from server import config
 from server.llm.models_config import ModelRoute, ModelSpec, route
@@ -120,6 +122,18 @@ class LLMResult:
     # rules change later.
     provider_region: str = field(default_factory=config.model_provider_region)
 
+    # Grounding. Empty on every call that did not ask for live search, which is
+    # all of them except a copilot turn in a lab whose teacher allowed
+    # information beyond the case.
+    sources: list[dict] = field(default_factory=list)
+    # Google's Search Suggestions, as the HTML the provider returns. Displaying
+    # it is a condition of using Grounding with Google Search, so it travels
+    # with the reply rather than being reconstructed later.
+    search_entry_html: str | None = None
+    # Whether the tool was OFFERED, not whether the model chose to use it: it
+    # is what the billable request is, and what the T9 check keys off.
+    searched: bool = False
+
 
 def _chain(exc: BaseException):
     """Every exception in the chain, following both __cause__ and __context__."""
@@ -182,13 +196,66 @@ def _client(timeout_seconds: int):
     return _clients[timeout_seconds]
 
 
-def _call(spec: ModelSpec, contents, system_instruction, want_json, timeout_seconds):
+def _grounding(response) -> tuple[list[dict], str | None]:
+    """What the model actually read, and Google's Search Suggestions.
+
+    **Every field is optional and none of it is worth an exception.** A reply
+    whose grounding metadata is missing or shaped unexpectedly is still a valid
+    reply; losing the source list degrades the record, while raising here would
+    lose the student's turn. So this reads defensively throughout and returns
+    empty rather than failing, exactly as the usage-token extraction does.
+
+    The URI is a provider redirect that **expires after about thirty days**,
+    which is why the title and the domain are kept beside it: the transcript is
+    the record of assessment, and it has to still say where a claim came from
+    once the link is dead.
+    """
+    candidates = getattr(response, "candidates", None) or []
+    meta = getattr(candidates[0], "grounding_metadata", None) if candidates else None
+    if meta is None:
+        return [], None
+
+    sources, seen = [], set()
+    # Stamped the way every other instant in this product is: naive UTC, ISO
+    # 8601 with an explicit Z. Spelled out rather than imported, because
+    # `server.models` must not be imported at module scope here -- see
+    # `_record`, which imports it inside the function for the same reason.
+    retrieved_at = datetime.now(UTC).replace(microsecond=0, tzinfo=None).isoformat() + "Z"
+    for chunk in (getattr(meta, "grounding_chunks", None) or []):
+        web = getattr(chunk, "web", None)
+        uri = (getattr(web, "uri", None) or "").strip() if web else ""
+        if not uri or uri in seen:
+            continue
+        seen.add(uri)
+        title = (getattr(web, "title", None) or "").strip()
+        # The SDK supplies the publisher's domain on newer versions and folds
+        # it into the title on older ones. Parsing the URI is the last resort
+        # and the worst answer: it is a Google redirect, so it yields Google's
+        # host rather than the publisher's.
+        domain = (getattr(web, "domain", None) or "").strip() or title or urlparse(uri).netloc
+        sources.append({
+            "title": title or domain or uri,
+            "domain": domain,
+            "uri": uri,
+            "retrieved_at": retrieved_at,
+        })
+
+    entry = getattr(meta, "search_entry_point", None)
+    html = (getattr(entry, "rendered_content", None) or None) if entry else None
+    return sources, html
+
+
+def _call(spec: ModelSpec, contents, system_instruction, want_json, web_search,
+          timeout_seconds):
     from google.genai import types
 
     cfg = types.GenerateContentConfig(
         system_instruction=system_instruction,
         temperature=spec.temperature,
         response_mime_type="application/json" if want_json else "text/plain",
+        # Offered only when the caller asked. The model still decides whether a
+        # given turn needs a search.
+        tools=[types.Tool(google_search=types.GoogleSearch())] if web_search else None,
     )
     response = _client(timeout_seconds).models.generate_content(
         model=spec.model, contents=contents, config=cfg,
@@ -201,8 +268,10 @@ def _call(spec: ModelSpec, contents, system_instruction, want_json, timeout_seco
         raise IncompleteResponseError(f"the model returned nothing (finish_reason={finish})")
 
     usage = getattr(response, "usage_metadata", None)
-    return text, (getattr(usage, "prompt_token_count", 0) or 0,
-                  getattr(usage, "candidates_token_count", 0) or 0)
+    return (text,
+            (getattr(usage, "prompt_token_count", 0) or 0,
+             getattr(usage, "candidates_token_count", 0) or 0),
+            _grounding(response) if web_search else ([], None))
 
 
 # A small grace on top of the HTTP timeout, so that when the transport does
@@ -247,12 +316,25 @@ def _call_within(timeout_seconds: int, task: str, *args):
 
 def generate(task: str, *, contents, system_instruction: str | None = None,
              want_json: bool = False, usage_context: dict | None = None,
-             model_route: ModelRoute | None = None) -> LLMResult:
+             model_route: ModelRoute | None = None,
+             web_search: bool = False) -> LLMResult:
     """Call the model for one task, with retries, failover and a budget.
 
     ``contents`` is whatever the SDK accepts: a string, a list of parts for a
     multimodal call, or a conversation.
+
+    ``web_search`` offers the model Google Search grounding for this call. It
+    is a **per-call** argument and not a property of the route: whether a turn
+    may search is a rail the teacher set, while ``models_config`` deliberately
+    keeps the choice of model in code. The caller is responsible for having
+    checked the rail -- nothing below re-reads it.
     """
+    if web_search and want_json:
+        # The provider rejects a tool call combined with a JSON response mime
+        # type, and every JSON caller here is a validator that has no business
+        # searching anyway. Raised at the call site rather than discovered as a
+        # 400 in production.
+        raise ValueError(f"{task}: web_search cannot be combined with want_json")
     chosen = model_route or route(task)
     started = time.monotonic()
     deadline = chosen.deadline_seconds
@@ -271,9 +353,9 @@ def generate(task: str, *, contents, system_instruction: str | None = None,
             remaining = int(deadline - elapsed) if deadline is not None else 120
             attempts += 1
             try:
-                text, (tokens_in, tokens_out) = _call_within(
+                text, (tokens_in, tokens_out), (sources, entry_html) = _call_within(
                     max(remaining, 5), task,
-                    spec, contents, system_instruction, want_json,
+                    spec, contents, system_instruction, want_json, web_search,
                 )
             except Exception as exc:  # noqa: BLE001 - classified below
                 last = exc
@@ -290,6 +372,7 @@ def generate(task: str, *, contents, system_instruction: str | None = None,
                 attempts=attempts, used_fallback=is_fallback,
                 input_tokens=tokens_in, output_tokens=tokens_out,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                sources=sources, search_entry_html=entry_html, searched=web_search,
             )
             _record(result, usage_context, status="ok")
             return result
@@ -324,6 +407,9 @@ def _record(result: LLMResult, usage_context: dict | None, *, status: str,
             attempts=result.attempts,
             used_fallback=result.used_fallback,
             latency_ms=result.latency_ms,
+            # Grounding is billed per request rather than per token, so the
+            # token columns cannot account for it.
+            web_searches=1 if result.searched else 0,
             status=status,
             error=error,
             target_type=context.get("target_type"),

@@ -11,7 +11,7 @@
  * Phase 3. That is a clean seam: layout survives, behaviour is added.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 
 import Sidebar from './components/Sidebar.jsx'
 import { Spinner, Strip } from './components/ui.jsx'
@@ -20,14 +20,13 @@ import { EMPTY_AUTH, isFaculty, isStudent, normalizeAuth } from './lib/auth.js'
 import { apiFetch } from './lib/api.js'
 import { buildFacultyNav, buildStudentNav } from './lib/nav.js'
 import LoginPage from './pages/LoginPage.jsx'
-import CaseReviewPage from './pages/faculty/CaseReviewPage.jsx'
-import CaseUploadPage from './pages/faculty/CaseUploadPage.jsx'
+import AccountPage from './pages/faculty/AccountPage.jsx'
+import CaseFlowPage from './pages/faculty/CaseFlowPage.jsx'
 import CasesPage from './pages/faculty/CasesPage.jsx'
 import CohortsPage from './pages/faculty/CohortsPage.jsx'
 import DashboardPage from './pages/faculty/DashboardPage.jsx'
 import EvaluationsPage from './pages/faculty/EvaluationsPage.jsx'
-import LabConsolePage from './pages/faculty/LabConsolePage.jsx'
-import LabsPage from './pages/faculty/LabsPage.jsx'
+import InstitutionPage from './pages/faculty/InstitutionPage.jsx'
 import ReportPage from './pages/faculty/ReportPage.jsx'
 import StudentsPage from './pages/faculty/StudentsPage.jsx'
 import AssignmentsPage from './pages/student/AssignmentsPage.jsx'
@@ -66,6 +65,18 @@ function Shell({ nav, children }) {
       </main>
     </div>
   )
+}
+
+/* The old case-review and lab-console URLs, resolved onto the step of the
+ * create flow that did their job. */
+function ResumeCase() {
+  const { caseId } = useParams()
+  return <Navigate to={`/cases/new?case=${caseId}&step=2`} replace />
+}
+
+function ResumeLab() {
+  const { assignmentId } = useParams()
+  return <Navigate to={`/cases/new?lab=${assignmentId}&step=4`} replace />
 }
 
 export default function App() {
@@ -158,15 +169,22 @@ export default function App() {
             <Routes>
               <Route path="/" element={<DashboardPage />} />
               <Route path="/cases" element={<CasesPage />} />
-              <Route path="/cases/new" element={<CaseUploadPage />} />
-              <Route path="/cases/:caseId" element={<CaseReviewPage />} />
-              <Route path="/labs" element={<LabsPage />} />
-              <Route path="/labs/new" element={<LabConsolePage />} />
-              <Route path="/labs/:assignmentId" element={<LabConsolePage />} />
+              <Route path="/cases/new" element={<CaseFlowPage />} />
+              {/* The four screens the create flow absorbed. Kept as redirects
+                  rather than deleted: a teacher's bookmark, a link in an email
+                  from last term and the browser's own history all still point
+                  here, and landing on "page not found" would read as lost
+                  work rather than a moved screen. */}
+              <Route path="/cases/:caseId" element={<ResumeCase />} />
+              <Route path="/labs" element={<Navigate to="/cases" replace />} />
+              <Route path="/labs/new" element={<Navigate to="/cases/new" replace />} />
+              <Route path="/labs/:assignmentId" element={<ResumeLab />} />
               <Route path="/evaluations" element={<EvaluationsPage />} />
               <Route path="/reports/:sessionId" element={<ReportPage />} />
               <Route path="/cohorts" element={<CohortsPage />} />
               <Route path="/students" element={<StudentsPage />} />
+              <Route path="/institution" element={<InstitutionPage />} />
+              <Route path="/account" element={<AccountPage />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
           </Shell>

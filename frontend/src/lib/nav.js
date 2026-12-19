@@ -8,9 +8,18 @@
  *
  * A group with no visible children is dropped rather than rendered empty.
  *
- * Labels are the design file's, verbatim: "Case Labs", "Create Case Lab",
- * "View My Labs", "Evaluations", "My Programme", "My Batches", "My Students".
- * The one change is Batches -> Cohorts, which is the MBA noun.
+ * **Three items under Cases, not five.** The earlier tree split one job across
+ * four of them -- upload a case, review the parse, create a lab, view the labs
+ * -- and a teacher who had uploaded a document had no way of knowing that three
+ * more screens stood between them and a cohort. Uploading, reviewing, choosing
+ * the question, setting the rails and assigning are one flow and now live on
+ * one screen. Everything that flow has produced, at whatever stage it stopped,
+ * is one list.
+ *
+ * **The word "lab" is gone from the interface.** A case and the exercise set on
+ * it were two nouns for what a teacher does once, and the distinction was ours
+ * rather than theirs. The API, the models and the tables still say assignment
+ * and lab; nothing a teacher reads does.
  */
 import { can } from './auth.js'
 
@@ -18,26 +27,48 @@ export function buildFacultyNav(permissions) {
   const groups = [
     { path: '/', label: 'Dashboard', icon: 'home', end: true },
     {
-      key: 'labs',
-      label: 'Case Labs',
+      key: 'cases',
+      label: 'My Teachings',
       icon: 'labs',
       defaultOpen: true,
       children: [
-        can(permissions, 'case:upload') && { path: '/cases/new', label: 'Upload a Case' },
-        can(permissions, 'case:view') && { path: '/cases', label: 'My Cases', end: true },
-        can(permissions, 'assignment:manage') && { path: '/labs/new', label: 'Create Case Lab' },
-        can(permissions, 'assignment:view') && { path: '/labs', label: 'View My Labs', end: true },
+        // Creating needs both halves of what used to be two screens, so it
+        // takes the stricter of the two permissions rather than either.
+        can(permissions, 'case:upload') &&
+          can(permissions, 'assignment:manage') && { path: '/cases/new', label: 'Create a Case' },
+        can(permissions, 'assignment:view') && { path: '/cases', label: 'View Cases', end: true },
         can(permissions, 'evaluation:view') && { path: '/evaluations', label: 'Evaluations' },
       ].filter(Boolean),
     },
     {
       key: 'programme',
-      label: 'My Programme',
+      label: 'My Classroom',
       icon: 'people',
       defaultOpen: true,
       children: [
-        can(permissions, 'cohort:view') && { path: '/cohorts', label: 'My Cohorts' },
+        can(permissions, 'cohort:view') && { path: '/cohorts', label: 'My Batches' },
         can(permissions, 'student:view') && { path: '/students', label: 'My Students' },
+      ].filter(Boolean),
+    },
+    {
+      /* Administration. Closed by default, unlike the two above: it is where a
+       * teacher goes once to set something up, not where they work.
+       *
+       * Exam conditions live here as well as on the case wizard, and that is
+       * deliberate rather than duplication. On the wizard they are this case's
+       * switches; here they are the school's default, which every case created
+       * afterwards starts from. A teacher who wants proctored cases sets it
+       * once instead of remembering a switch every time -- which is exactly
+       * what went wrong before this screen existed. */
+      key: 'administration',
+      label: 'Administration',
+      icon: 'settings',
+      children: [
+        can(permissions, 'tenant:settings:view') && {
+          path: '/institution',
+          label: 'Institute Configurations',
+        },
+        { path: '/account', label: 'Change Password' },
       ].filter(Boolean),
     },
   ]

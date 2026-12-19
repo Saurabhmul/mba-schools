@@ -38,3 +38,27 @@ body {
  * count, roll number, clock, score and exhibit cell -- a session timer that
  * jitters as the digits change reads as broken. */
 .tvx-nums { font-variant-numeric: tabular-nums; }
+
+/* The lab, in fullscreen.
+ *
+ * Only the background is needed. The browser's own fullscreen stylesheet
+ * already pins the element to the viewport with `position: fixed; inset: 0`
+ * and neutralises its margins, so the shell's negative margins and
+ * `h-[calc(100vh-…)]` take care of themselves.
+ *
+ * What it does not do is give it a background. `bg-slate-50` lives on `body`,
+ * and a fullscreen element is promoted out of the page into the top layer,
+ * where `body` is no longer behind it -- so without this the lab paints over
+ * the black `::backdrop` and reads as a rendering fault at the exact moment a
+ * student is told the session is being recorded.
+ *
+ * Written as a plain `:fullscreen` rule rather than mirrored into React state:
+ * the selector can never disagree with reality, which a boolean can. */
+.lab-shell:fullscreen,
+.lab-shell:-webkit-full-screen {
+  @apply overflow-y-auto bg-slate-50;
+}
+
+.lab-shell:fullscreen::backdrop {
+  @apply bg-slate-50;
+}

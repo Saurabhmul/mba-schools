@@ -36,7 +36,8 @@ from server.guardrails.prompts import (
     TURN_REMINDER,
 )
 
-__all__ = ["PROMPT_VERSION", "CompiledLab", "compile_lab", "experience_lines"]
+__all__ = ["PROMPT_VERSION", "CompiledLab", "compile_lab", "experience_lines",
+           "questions_block"]
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,8 @@ def short_settings_line(cfg: RailConfig) -> str:
     ])
 
 
-def validator_checklist(cfg: RailConfig, *, has_position: bool) -> list[str]:
+def validator_checklist(cfg: RailConfig, *, has_position: bool,
+                        searched: bool = False) -> list[str]:
     """Which rules the output validator checks on this turn.
 
     The three locked rails always. The conditional ones **only when they are
@@ -109,25 +111,63 @@ def validator_checklist(cfg: RailConfig, *, has_position: bool) -> list[str]:
     information would block correct behaviour, and checking T5 after a
     position is committed would block the discussion the gate exists to
     unlock.
+
+    T4 and T9 are mirrors and are never both present: T4 forbids outside
+    information, T9 requires that the outside information a lab permits be
+    attributed. **T9 is checked only when the turn could actually search.**
+    Where the teacher allowed outside information but no search ran -- the
+    kill switch, the session's cap, or simply a turn the model answered from
+    the case -- the copilot is drawing on general knowledge the teacher
+    consented to, and demanding a citation for it would refuse replies that
+    this lab has always allowed.
     """
     checks = [rail_id for rail_id, _ in LOCKED_RAILS]
     if not cfg.allow_outside_info:
         checks.append("T4")
+    elif searched:
+        checks.append("T9")
     if cfg.require_position_first and not has_position:
         checks.append("T5")
     return checks
 
 
-def compile_lab(cfg: RailConfig, *, question: dict, case_text: str,
+def questions_block(questions: list[dict]) -> str:
+    """The assigned questions, as the copilot reads them.
+
+    A teacher may set more than one. The heading agrees in number, so a
+    single-question lab reads exactly as it always did; a multi-question one
+    gets one extra line saying that all of them are the assignment, because
+    otherwise a list reads as a menu to choose from.
+
+    Numbered by the question's own number in the case, not 1..n here: a
+    teacher who assigns the second and fourth questions has students reading a
+    document in which those are 2 and 4, and renumbering them would make the
+    copilot and the document disagree.
+    """
+    if not questions:
+        return "THE STUDENT'S ASSIGNED QUESTION\n(No question was recorded.)"
+
+    head = ("THE STUDENT'S ASSIGNED QUESTION" if len(questions) == 1
+            else f"THE STUDENT'S {len(questions)} ASSIGNED QUESTIONS")
+    parts = [head]
+    if len(questions) > 1:
+        parts.append("All of these are the assignment. The student may work on them in any "
+                     "order, and may be partway through one when they ask about another.\n")
+    for n, q in enumerate(questions, start=1):
+        title = (q.get("short_title") or "").strip()
+        parts.append(f"{q.get('number', n)}. {title}".rstrip())
+        parts.append(q.get("text", "") + ("\n" if n < len(questions) else ""))
+    return "\n".join(parts)
+
+
+def compile_lab(cfg: RailConfig, *, questions: list[dict], case_text: str,
                 institution: str, module: str, position: str | None = None,
-                document_text: str | None = None) -> CompiledLab:
+                document_text: str | None = None, searched: bool = False) -> CompiledLab:
     """Compile one lab configuration into everything downstream needs."""
     brief = SYSTEM_BRIEF.format(
         institution=institution,
         module=module,
-        question_number=question.get("number", 1),
-        question_title=question.get("short_title") or "",
-        question_text=question.get("text", ""),
+        questions_block=questions_block(questions),
         rail_lines=_rail_lines(cfg),
         challenge_by_question=CHALLENGE_BY_QUESTION,
         position_block=_position_block(position),
@@ -139,7 +179,8 @@ def compile_lab(cfg: RailConfig, *, question: dict, case_text: str,
     )
     return CompiledLab(
         system_brief=brief,
-        validator_checklist=validator_checklist(cfg, has_position=bool(position)),
+        validator_checklist=validator_checklist(cfg, has_position=bool(position),
+                                                searched=searched),
         validator_guidance=OUTPUT_VALIDATOR_GUIDANCE + "\n\n" + OUTPUT_VALIDATOR_ADDENDUM,
         short_settings=short_settings_line(cfg),
         prompt_version=PROMPT_VERSION,
@@ -184,8 +225,9 @@ def experience_lines(cfg: RailConfig) -> list[dict]:
         "It will not supply company or market background. It points them back to the case text."
     )})
     lines.append({"allowed": cfg.allow_outside_info, "text": (
-        "It may draw on information beyond the case, and will say when it does. That is "
-        "general knowledge, which is neither verified nor current."
+        "It may search the web when a question needs current facts, and will say when "
+        "something comes from outside the case. Students see the sources it used, and an "
+        "outside figure it cannot attribute is refused."
         if cfg.allow_outside_info else
         "It is restricted to the case material. Requests for current figures are refused and "
         "redirected to what the exhibits show."

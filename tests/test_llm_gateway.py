@@ -200,7 +200,7 @@ def test_a_wedged_call_is_abandoned_at_the_budget(monkeypatch):
 
 def test_the_cap_does_not_fire_on_a_call_that_returns_in_time(monkeypatch):
     monkeypatch.setattr(router, "_call",
-                        lambda *a, **k: ("a reply", (1, 2)))
+                        lambda *a, **k: ("a reply", (1, 2), ([], None)))
     monkeypatch.setattr(router, "_record", lambda *a, **k: None)
 
     route = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=30)
@@ -222,3 +222,106 @@ def test_a_provider_error_still_surfaces_on_the_callers_thread(monkeypatch):
     route = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=30)
     with pytest.raises(LLMUnavailable, match="invalid argument"):
         router.generate("copilot", contents="hi", model_route=route)
+
+
+# ------------------------------------------------------------ live search
+#
+# Search is offered per CALL, never per route: whether a turn may search is a
+# rail the teacher set, while the choice of model stays in code.
+
+
+class _Web:
+    def __init__(self, uri, title=None, domain=None):
+        self.uri, self.title, self.domain = uri, title, domain
+
+
+class _Chunk:
+    def __init__(self, web):
+        self.web = web
+
+
+class _Meta:
+    def __init__(self, chunks, entry=None):
+        self.grounding_chunks = chunks
+        self.search_entry_point = entry
+
+
+class _Candidate:
+    def __init__(self, meta):
+        self.grounding_metadata = meta
+
+
+class _Response:
+    """Only the attributes the extractor actually reads."""
+    def __init__(self, text="a reply", meta=None):
+        self.text = text
+        self.candidates = [_Candidate(meta)] if meta is not None else []
+        self.usage_metadata = None
+
+
+def test_the_search_tool_is_offered_only_when_the_caller_asks(monkeypatch):
+    seen = {}
+
+    def fake(spec, contents, system_instruction, want_json, web_search, timeout):
+        seen["web_search"] = web_search
+        return "a reply", (1, 2), ([], None)
+
+    monkeypatch.setattr(router, "_call", fake)
+    monkeypatch.setattr(router, "_record", lambda *a, **k: None)
+    r = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=30)
+
+    router.generate("copilot", contents="hi", model_route=r)
+    assert seen["web_search"] is False, "a plain call must never carry the tool"
+
+    router.generate("copilot", contents="hi", model_route=r, web_search=True)
+    assert seen["web_search"] is True
+
+
+def test_search_cannot_be_combined_with_a_json_response():
+    """The provider rejects a tool alongside a JSON mime type, and every JSON
+    caller here is a validator with no business searching. Raised at the call
+    site rather than discovered as a 400 in production."""
+    with pytest.raises(ValueError, match="want_json"):
+        router.generate("input_validator", contents="hi", want_json=True, web_search=True)
+
+
+def test_grounding_becomes_the_sources_on_the_result(monkeypatch):
+    entry = type("E", (), {"rendered_content": "<div>chip</div>"})()
+    meta = _Meta([_Chunk(_Web("https://redirect/1", title="Reuters", domain="reuters.com"))],
+                 entry)
+    monkeypatch.setattr(router, "_call",
+                        lambda *a, **k: ("a reply", (1, 2), router._grounding(_Response(meta=meta))))
+    monkeypatch.setattr(router, "_record", lambda *a, **k: None)
+
+    r = ModelRoute(name="t", primary=ModelSpec("gemini", "m"), deadline_seconds=30)
+    result = router.generate("copilot", contents="hi", model_route=r, web_search=True)
+
+    assert result.sources == [{"title": "Reuters", "domain": "reuters.com",
+                               "uri": "https://redirect/1",
+                               "retrieved_at": result.sources[0]["retrieved_at"]}]
+    # The record of assessment outlives the link: the redirect expires after
+    # about a month, the title and domain do not.
+    assert result.sources[0]["retrieved_at"].endswith("Z")
+    assert result.search_entry_html == "<div>chip</div>"
+    assert result.searched is True
+
+
+def test_a_reply_with_no_grounding_is_not_an_error():
+    """A grounded request where the model chose not to search is ordinary."""
+    assert router._grounding(_Response(meta=None)) == ([], None)
+    assert router._grounding(_Response(meta=_Meta([]))) == ([], None)
+
+
+def test_a_malformed_chunk_is_skipped_rather_than_raising():
+    """Losing a source degrades the record. Raising loses the student's turn."""
+    meta = _Meta([
+        _Chunk(None),
+        _Chunk(_Web("")),
+        _Chunk(_Web("https://redirect/1", title="Reuters")),
+        _Chunk(_Web("https://redirect/1", title="Reuters")),  # the same page twice
+    ])
+    sources, _ = router._grounding(_Response(meta=meta))
+    assert [s["uri"] for s in sources] == ["https://redirect/1"]
+    # No domain field from the SDK: the title carries it on older versions, and
+    # parsing the redirect would only ever yield Google's own host.
+    assert sources[0]["domain"] == "Reuters"

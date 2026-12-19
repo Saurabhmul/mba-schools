@@ -20,6 +20,7 @@ from server.auth.session import current_user
 from server.guardrails import RailConfig
 from server.guardrails import drafting as drafting_mod
 from server.guardrails.validators import check_provenance
+from server.lab import integrity, integrity_log, submission
 from server.lab.runtime import compiled_for, run_turn
 from server.llm import LLMUnavailable, generate
 from server.logger import get_logger
@@ -98,10 +99,12 @@ def send_turn(session_id: int):
     if not message.strip():
         return jsonify(error="empty", message="Type something first."), 400
 
-    if session.status == "not_started":
-        session.status = "in_progress"
-        session.started_at = utcnow()
-        db.session.commit()
+    # Shared with the portal's open-a-lab endpoint, so a first message in a
+    # session that was never formally opened still gets a clock, an audit row
+    # and -- the one that matters -- its exam conditions frozen. The platform is
+    # unknown here, which is fine: a NULL platform means *do not enforce*, and
+    # the next departure stamps the device onto the event.
+    submission.begin(session)
 
     outcome = run_turn(session, message.strip())
 
@@ -151,8 +154,42 @@ def commit_position(session_id: int):
     db.session.add(position)
     audit("lab.position_committed", target_type="session", target_id=session.id,
           tenant_id=session.tenant_id, meta={"version": position.version})
+    # The draft has become a commitment; there is nothing half-written left.
+    session.position_draft = None
+    session.position_draft_at = None
     db.session.commit()
     return jsonify(position=position.to_dict()), 201
+
+
+@lab_bp.put("/<int:session_id>/position-draft")
+@student_required
+def save_position_draft(session_id: int):
+    """Autosave the position the student is still writing.
+
+    This exists because it did not. The box was component state, so closing the
+    tab, the timeout sweep, and a third proctoring strike each threw away a
+    half-written position in silence -- and a position is two or three
+    sentences a student may have spent ten minutes on.
+
+    Deliberately **not** a commitment: it does not open the drafting gate, does
+    not appear in the position history, and does not count as "has committed a
+    position" anywhere. It is the textarea, saved.
+
+    Allowed on a locked session? No -- but it answers 200 rather than 409, so
+    a flush racing a submit cannot make the lab show "Not saved" for work that
+    is already safely part of a submitted session.
+    """
+    session = _session_or_404(session_id)
+    if session is None:
+        return jsonify(error="not_found"), 404
+    if submission.is_closed(session):
+        return jsonify(saved=False, locked=True)
+
+    text = (request.get_json(silent=True) or {}).get("text")
+    session.position_draft = (text or "").strip() or None
+    session.position_draft_at = utcnow()
+    db.session.commit()
+    return jsonify(saved=True, locked=False)
 
 
 # ---------------------------------------------------------------- document
@@ -361,15 +398,8 @@ def submit(session_id: int):
     if session.status in ("submitted", "evaluated", "published"):
         return jsonify(error="submitted", message="You have already submitted this."), 409
 
-    session.status = "submitted"
-    session.submitted_at = utcnow()
-    audit("lab.submitted", target_type="session", target_id=session.id,
-          tenant_id=session.tenant_id,
-          meta={"turns": session.turn_count,
-                "positions": session.positions.count(),
-                "extraction_attempts": session.extraction_attempt_count})
-    db.session.commit()
-    logger.info("session submitted", session_id=session.id, turns=session.turn_count)
+    # One path for all three ways a session ends -- see server/lab/submission.py.
+    submission.finalise(session, via=submission.BY_STUDENT)
     return jsonify(session=session.to_dict())
 
 
@@ -384,7 +414,7 @@ def state(session_id: int):
     session = _session_or_404(session_id)
     if session is None:
         return jsonify(error="not_found"), 404
-    compiled, question, position = compiled_for(session, include_document=False)
+    compiled, _questions, position = compiled_for(session, include_document=False)
     return jsonify(
         status=session.status,
         window=_window_state(session),
@@ -393,4 +423,101 @@ def state(session_id: int):
         has_position=bool(position),
         drafting=session.guardrail_config.drafting,
         prompt_version=compiled.prompt_version,
+        proctoring=integrity_log.state_for(session),
     )
+
+
+@lab_bp.post("/<int:session_id>/integrity")
+@student_required
+def report_integrity(session_id: int):
+    """The student left the lab, or came back.
+
+    **This endpoint almost never refuses.** A session already submitted, an
+    edge arriving out of order, a report from a tab the student abandoned --
+    every one is absorbed and answered 200. A 4xx here would surface as an
+    error over a record-keeping detail the student can neither see nor act on,
+    in the middle of an assessed session. The two things it will refuse are a
+    session that is not theirs and a body it cannot read, because both mean the
+    caller is confused rather than the student.
+
+    **The ladder is the server's.** The browser reports only *that* it left and
+    *that* it came back. Everything else -- when, for how long, whether that
+    counts, how many have counted, and whether this is the one that ends the
+    session -- is decided here, from the database. A student who reloads,
+    opens a second tab, or edits the page changes none of it.
+
+    The event is committed **before** enforcement is attempted, so a failure to
+    submit can never roll back the evidence of why we tried.
+    """
+    session = _session_or_404(session_id)
+    if session is None:
+        return jsonify(error="not_found"), 404
+
+    body = request.get_json(silent=True) or {}
+    state_name = body.get("state")
+    if state_name not in ("away", "back"):
+        return jsonify(error="bad_state"), 422
+    kind = body.get("kind")
+    if kind not in integrity.KINDS:
+        kind = integrity.KIND_FOCUS_LOSS
+    platform = body.get("platform")
+    if platform not in integrity.PLATFORMS:
+        platform = None
+
+    controls = integrity.controls_for(session)
+    # Not recording, or already over: nothing to record and nothing to decide.
+    # Answered rather than refused -- a lab that kept reporting after submit is
+    # a lab with a stale tab open, not a problem the student created.
+    if not controls.recording or submission.is_closed(session):
+        return jsonify(**integrity_log.state_for(session), verdict=integrity.VERDICT_NONE,
+                       submitted=submission.is_closed(session))
+
+    now = utcnow()
+    if state_name == "away":
+        integrity_log.open_departure(session, kind, now, platform)
+    else:
+        integrity_log.close_departure(session, now, platform)
+
+    # The last device seen, for the teacher's line. Enforcement reads the
+    # platform on the departure itself, because a session can legitimately move
+    # between devices across a window that is days long.
+    if platform:
+        session.client_platform = platform
+
+    strikes = integrity_log.strike_count(session)
+    # The budget is read the same way as the ladder: back from the database,
+    # counted and closed departures only. It can therefore only be spent on a
+    # return edge -- an open departure adds nothing until it ends.
+    away = integrity_log.counted_away_seconds(session) if controls.away_limit else 0
+    verdict = integrity.verdict_for(strikes, controls=controls, platform=platform,
+                                    away_seconds=away)
+    reason = integrity.submit_reason(strikes, away, controls=controls, platform=platform)
+
+    # Committed before anything is enforced on it.
+    db.session.commit()
+
+    submitted = False
+    if verdict == integrity.VERDICT_SUBMITTED:
+        # Re-read under a row lock: the student may have pressed submit, or the
+        # sweep may have run, between the strike landing and here.
+        locked = (Session.query.filter_by(id=session.id)
+                  .with_for_update().first())
+        if locked is not None:
+            # One submit path for both reasons. The reason and the seconds go
+            # into the audit row, so the record of assessment says WHICH rule
+            # took the session -- "submitted by proctoring" alone has two
+            # possible answers.
+            submission.finalise(locked, via=submission.ON_INTEGRITY, now=now,
+                                meta={"strikes": strikes, "reason": reason,
+                                      "away_seconds": away})
+            db.session.refresh(session)
+        submitted = True
+        logger.warning("session submitted by proctoring",
+                       session_id=session.id, strikes=strikes, reason=reason,
+                       away_seconds=away)
+
+    # ``reason`` is said so the student is told the right rule: "you left too
+    # many times" is false to somebody who left twice for three minutes each.
+    return jsonify(**integrity_log.state_for(session), verdict=verdict,
+                   reason=reason if verdict == integrity.VERDICT_SUBMITTED else None,
+                   submitted=submitted or submission.is_closed(session))

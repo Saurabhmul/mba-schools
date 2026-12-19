@@ -17,6 +17,14 @@ The stages, and what each costs:
 
 A failure at any stage leaves the case in ``failed`` with a message the teacher
 can act on, never half-parsed and looking complete.
+
+**The checkpoint is also the progress bar.** ``GET /api/cases/<id>`` hands the
+latest one to the teacher's screen, which turns it into the five-step checklist
+they watch while they wait. So a ``stage`` name here is a published contract,
+not a log line: ``frontend/src/lib/parseProgress.js`` maps each one to a row,
+and renaming one silently stalls that row. The stages are checkpointed on the
+way IN as well as out, because a step that takes forty seconds needs to be
+shown as running, not as not-yet-started.
 """
 from __future__ import annotations
 
@@ -56,6 +64,10 @@ def run_case_ingestion(handle) -> dict:
     db.session.commit()
 
     # --- 1. the original ---------------------------------------------------
+    # Everything from here to the next checkpoint -- download, text extraction,
+    # rendering an image of every page -- was invisible: the teacher's screen
+    # saw a null checkpoint and could not tell a queued job from a working one.
+    handle.checkpoint({"stage": "opening"})
     try:
         blob = download_case(wrapped_dek=tenant.dek_wrapped, storage_key=case.storage_key)
     except Exception as exc:  # noqa: BLE001
@@ -73,7 +85,8 @@ def run_case_ingestion(handle) -> dict:
     case.page_count = extraction.page_count
     case.from_scan = extraction.from_scan
     db.session.commit()
-    handle.checkpoint({"stage": "extracted", "pages": extraction.page_count})
+    handle.checkpoint({"stage": "extracted", "pages": extraction.page_count,
+                       "from_scan": extraction.from_scan})
 
     # --- 3. page text and images ------------------------------------------
     CasePage.query.filter_by(case_id=case.id).delete()
@@ -128,17 +141,27 @@ def run_case_ingestion(handle) -> dict:
         )
 
     # --- 5. structure -----------------------------------------------------
+    # Checkpointed before the call, not only after: this is one model call over
+    # the entire case and the longest single wait in the parse. It also
+    # refreshes the heartbeat, which narrows the window in which the reaper can
+    # take the job away mid-call.
+    handle.checkpoint({"stage": "structuring"})
     try:
         structured = structure_mod.structure_case(
             extraction.text, tenant_id=case.tenant_id, case_id=case.id,
         )
     except Exception as exc:  # noqa: BLE001
         return _fail(case, str(exc))
-    handle.checkpoint({"stage": "structured"})
+    handle.checkpoint({"stage": "structured",
+                       "exhibits": len(structured.get("exhibits") or []),
+                       "questions": len(structured.get("questions") or [])})
 
     # --- 6. the exhibits the text pass could not read ---------------------
     by_page = {p.number: p for p in extraction.pages}
-    for page_number in vision_mod.pages_needing_vision(structured, extraction):
+    # Hoisted so the checkpoint can say "2 of 4" rather than a bare page
+    # number: a page number alone cannot say how much is left.
+    vision_pages = vision_mod.pages_needing_vision(structured, extraction)
+    for done, page_number in enumerate(vision_pages, start=1):
         page = by_page.get(page_number)
         if not page or not page.image_png:
             continue
@@ -156,9 +179,16 @@ def run_case_ingestion(handle) -> dict:
             e for e in structured["exhibits"]
             if not (e.get("page") == page_number and not (e.get("content") or "").strip())
         ] + read
-        handle.checkpoint({"stage": "vision", "page": page_number})
+        handle.checkpoint({"stage": "vision", "page": page_number,
+                           "done": done, "of": len(vision_pages)})
 
     # --- 7. write the rows ------------------------------------------------
+    # vision_pages goes with it so the screen can say whether the exhibits were
+    # read off the text or off the page images -- by this point the vision
+    # checkpoints are overwritten and that is no longer recoverable.
+    handle.checkpoint({"stage": "saving", "exhibits": len(structured.get("exhibits") or []),
+                       "questions": len(structured.get("questions") or []),
+                       "vision_pages": len(vision_pages)})
     CaseExhibit.query.filter_by(case_id=case.id).delete()
     CaseQuestion.query.filter_by(case_id=case.id).delete()
     db.session.commit()

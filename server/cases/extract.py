@@ -242,4 +242,9 @@ def _table_to_markdown(table) -> str:
 
 
 def extract(blob: bytes, source_format: str) -> Extraction:
+    """Dispatch on what the case was stored as.
+
+    Uploads are PDF-only now, so the DOCX arm is reached only by re-parsing a
+    case that was uploaded before that rule. It stays for exactly that.
+    """
     return extract_pdf(blob) if source_format == "pdf" else extract_docx(blob)

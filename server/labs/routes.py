@@ -20,6 +20,7 @@ from server.audit import audit
 from server.auth.guards import faculty_required, requires_permission
 from server.auth.session import current_user
 from server.guardrails import RailConfig, experience_lines
+from server.lab import integrity
 from server.models import (
     Assignment,
     AssignmentQuestion,
@@ -29,6 +30,7 @@ from server.models import (
     Cohort,
     GuardrailConfig,
     Session,
+    Tenant,
     db,
     utcnow,
 )
@@ -75,6 +77,28 @@ def _lab_row(assignment, counts, now):
     }
 
 
+EXAM_KEYS = ("integrity_recording", "integrity_auto_submit", "integrity_away_limit")
+
+
+def _exam_conditions(body: dict, current: tuple[bool, bool, bool]) -> tuple[bool, bool, bool]:
+    """The two switches, read as one.
+
+    Auto-submit counts the departures recording produces, so it cannot be on
+    without it. Enforced here, again by a CHECK on both tables, and asserted a
+    third time in ``integrity.controls_for`` -- a teacher whose UI sends an
+    impossible pair gets the safe reading rather than an error.
+
+    ``current`` is what an absent key means, and it is the whole reason this
+    takes an argument. Reading a missing key as False made two things wrong: a
+    new lab could not inherit the school's default, and a PATCH carrying only
+    one of the pair silently cleared the other.
+    """
+    recording = bool(body.get("integrity_recording", current[0]))
+    auto = recording and bool(body.get("integrity_auto_submit", current[1]))
+    away = auto and bool(body.get("integrity_away_limit", current[2]))
+    return recording, auto, away
+
+
 def _session_counts(assignment_ids):
     """Totals per assignment, in one query rather than one per row."""
     if not assignment_ids:
@@ -110,7 +134,9 @@ def list_labs():
     if search:
         q = q.filter(Assignment.title.ilike(f"%{search}%"))
 
-    rows = q.order_by(Assignment.created_at.desc()).all()
+    # Most recently touched first: the lab list is a worklist, and the row a
+    # teacher just edited is the one they come back for.
+    rows = q.order_by(Assignment.updated_at.desc()).all()
     counts = _session_counts([a.id for a in rows])
     labs = [_lab_row(a, counts, now) for a in rows]
 
@@ -169,7 +195,7 @@ def get_lab(assignment_id: int):
 def list_cases():
     """The case picker. Tenant-scoped, and there is no browsable catalogue
     beyond it: Teevrix holds no case material and no case crosses a tenant."""
-    rows = scope_to_tenant(Case.query, Case).order_by(Case.created_at.desc()).all()
+    rows = scope_to_tenant(Case.query, Case).order_by(Case.updated_at.desc()).all()
     return jsonify(cases=[{**c.to_dict(), "question_count": c.questions.count()} for c in rows])
 
 
@@ -359,16 +385,41 @@ def create_guardrail_config():
     return jsonify(guardrail_config=config.to_config_dict(), id=config.id), 201
 
 
+def _resolve_questions(question_ids, case_id):
+    """The questions a teacher ticked, in the order they sent them.
+
+    Returns ``(questions, None)`` or ``(None, error_response)``. Duplicates are
+    dropped rather than rejected -- two rows for one question would violate the
+    unique constraint, and the teacher meant to ask it once either way.
+    """
+    seen, questions = set(), []
+    for qid in question_ids:
+        if qid in seen:
+            continue
+        seen.add(qid)
+        question = load_tenant_scoped(CaseQuestion, qid)
+        if question is None or question.case_id != case_id:
+            return None, (jsonify(error="not_found",
+                                  message="That question does not exist."), 404)
+        questions.append(question)
+    if not questions:
+        return None, (jsonify(
+            error="no_question",
+            message="Pick at least one question for your students to answer.",
+        ), 400)
+    return questions, None
+
+
 @labs_bp.post("")
 @faculty_required
 @requires_permission("assignment:manage")
 def create_lab():
     """Create or update a draft lab.
 
-    One question per assignment in v1, enforced here. The schema holds a list
-    so the design's multi-select works unchanged later, but the compiler, the
-    output validator's H1 check and the evaluation rubric are all written
-    against a single assigned question.
+    One or more questions per assignment. They are stored in the order the
+    teacher ticked them, and that order is what the copilot is briefed on,
+    what the student's screen lists and what the assessor reads -- all three
+    resolve them through this link table, so they cannot disagree.
     """
     tenant_id = current_tenant_id_or_403()
     body = request.get_json(silent=True) or {}
@@ -381,14 +432,9 @@ def create_lab():
         return jsonify(error="not_found", message="That rail configuration does not exist."), 404
 
     question_ids = body.get("case_question_ids") or []
-    if len(question_ids) != 1:
-        return jsonify(
-            error="one_question_only",
-            message="A lab asks exactly one question in this version.",
-        ), 400
-    question = load_tenant_scoped(CaseQuestion, question_ids[0])
-    if question is None or question.case_id != case.id:
-        return jsonify(error="not_found", message="That question does not exist."), 404
+    questions, bad = _resolve_questions(question_ids, case.id)
+    if bad is not None:
+        return bad
 
     cohort = load_tenant_scoped(Cohort, body.get("cohort_id")) if body.get("cohort_id") else None
 
@@ -401,10 +447,116 @@ def create_lab():
         retention_months=int(body.get("retention_months") or 12),
         created_by_user_id=current_user().id,
     )
+    # A new case starts from the school's own default, which the console sends
+    # explicitly and an API caller may simply omit. Seeded here, then owned by
+    # the lab: changing the school default afterwards never reaches this row.
+    school = integrity.defaults_for(db.session.get(Tenant, tenant_id))
+    (assignment.integrity_recording, assignment.integrity_auto_submit,
+     assignment.integrity_away_limit) = _exam_conditions(
+        body, (school.recording, school.auto_submit, school.away_limit))
     db.session.add(assignment)
     db.session.flush()
-    db.session.add(AssignmentQuestion(assignment_id=assignment.id,
-                                      case_question_id=question.id, ordinal=0))
+    for ordinal, question in enumerate(questions):
+        db.session.add(AssignmentQuestion(assignment_id=assignment.id,
+                                          case_question_id=question.id, ordinal=ordinal))
     audit("assignment.create", target_type="assignment", target_id=assignment.id)
     db.session.commit()
     return jsonify(lab=_lab_row(assignment, {}, utcnow())), 201
+
+
+@labs_bp.patch("/<int:assignment_id>")
+@faculty_required
+@requires_permission("assignment:manage")
+def update_lab(assignment_id: int):
+    """Change a lab that nobody has taken yet.
+
+    **A TRANSCRIPT is what makes a configuration unchangeable, not the
+    published flag.** Once students are in, the question, the rails and the
+    cohort are what their sessions were taken under, and rewriting them would
+    make every transcript unexplainable -- the same reason a rail config is
+    versioned rather than updated. But a lab that is open and that nobody has
+    opened yet has no such record to protect, and refusing there only forces a
+    teacher to publish a second, near-identical lab to the same cohort. That
+    happened: two labs on one case, and students starting the older one.
+
+    So the gate is the session count. A draft is editable, a published lab is
+    editable until the first session exists, and after that it is not.
+    A published lab's window is still moved through ``publish`` instead.
+
+    This exists because the create flow is resumable: a teacher who uploads a
+    case on Monday and assigns it on Thursday comes back to the same row rather
+    than making a second one.
+    """
+    assignment = load_tenant_scoped(Assignment, assignment_id)
+    if assignment is None:
+        return jsonify(error="not_found"), 404
+    # One row is enough to answer it. ``_session_counts`` is the batch version
+    # the list rows use, and the wrong shape for a single lookup.
+    taken = (db.session.query(Session.id)
+             .filter(Session.assignment_id == assignment.id).first() is not None)
+
+    body = request.get_json(silent=True) or {}
+
+    # **Exam conditions are exempt from that gate, and only they are.**
+    #
+    # The gate protects the transcript: the question, the rails and the cohort
+    # are what a session was taken under, and rewriting them would make the
+    # record unexplainable. Exam conditions cannot do that, because a session
+    # froze its own copy at the moment it started (``submission.begin``) and
+    # reads nothing from here afterwards. Changing them reaches sessions that
+    # start later and nothing else -- by construction, not by promise.
+    #
+    # Without this a teacher who forgot the switch had no way back: the console
+    # hides the controls once a lab is published, and the first student to open
+    # it closed this door too. The only remedy was to abandon the lab and build
+    # another one on the same case, which is how a cohort ends up with two.
+    if taken and any(key not in EXAM_KEYS for key in body):
+        return jsonify(
+            error="has_sessions",
+            message="Students have already started this lab. Its question and rails are what "
+                    "those sessions were taken under, and cannot be changed now. Exam "
+                    "conditions can still be changed, and apply to sessions that start after.",
+        ), 409
+
+    if "guardrail_config_id" in body:
+        config = load_tenant_scoped(GuardrailConfig, body.get("guardrail_config_id"))
+        if config is None:
+            return jsonify(error="not_found", message="That rail configuration does not exist."), 404
+        assignment.guardrail_config_id = config.id
+
+    if "case_question_ids" in body:
+        questions, bad = _resolve_questions(body.get("case_question_ids") or [],
+                                            assignment.case_id)
+        if bad is not None:
+            return bad
+        # Replace rather than append: the list the teacher sent is the whole
+        # assignment, and leaving the old rows behind would publish a lab
+        # asking questions they had just unticked.
+        AssignmentQuestion.query.filter_by(assignment_id=assignment.id).delete()
+        for ordinal, question in enumerate(questions):
+            db.session.add(AssignmentQuestion(assignment_id=assignment.id,
+                                              case_question_id=question.id, ordinal=ordinal))
+
+    if "cohort_id" in body:
+        cohort_id = body.get("cohort_id")
+        if cohort_id:
+            cohort = load_tenant_scoped(Cohort, cohort_id)
+            if cohort is None:
+                return jsonify(error="not_found", message="That cohort does not exist."), 404
+            assignment.cohort_id = cohort.id
+        else:
+            assignment.cohort_id = None
+
+    if body.get("title"):
+        assignment.title = str(body["title"])[:300]
+    if body.get("retention_months"):
+        assignment.retention_months = int(body["retention_months"])
+    if any(key in body for key in EXAM_KEYS):
+        (assignment.integrity_recording, assignment.integrity_auto_submit,
+         assignment.integrity_away_limit) = _exam_conditions(
+            body, (assignment.integrity_recording, assignment.integrity_auto_submit,
+                   assignment.integrity_away_limit))
+
+    audit("assignment.update", target_type="assignment", target_id=assignment.id)
+    db.session.commit()
+    return jsonify(lab=_lab_row(assignment, _session_counts([assignment.id]), utcnow()))

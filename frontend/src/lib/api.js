@@ -32,7 +32,7 @@ export function apiUrl(path) {
 }
 
 export class ApiError extends Error {
-  constructor(message, { status, code, details, payload, isNetworkError } = {}) {
+  constructor(message, { status, code, details, payload, isNetworkError, isAbort } = {}) {
     super(message)
     this.name = 'ApiError'
     this.status = status ?? 0
@@ -42,7 +42,18 @@ export class ApiError extends Error {
     // itself, so the raw payload has to survive.
     this.payload = payload ?? null
     this.isNetworkError = Boolean(isNetworkError)
+    // The caller abandoned the request on purpose. NOT a failure, and never a
+    // reachability signal -- a student pressing Stop must not raise the
+    // "server could not be reached" banner.
+    this.isAbort = Boolean(isAbort)
   }
+}
+
+/* A caller's abort reaches us as the same rejected fetch as a dead network, so
+ * it has to be told apart before anything concludes the server is gone. */
+function abortError(signal, err) {
+  if (!(signal?.aborted || err?.name === 'AbortError')) return null
+  return new ApiError('Stopped.', { code: 'aborted', isAbort: true })
 }
 
 /* Reachability, as a subscription rather than a thrown error. One dropped
@@ -79,7 +90,9 @@ export async function apiFetch(path, { method = 'GET', body, headers, signal } =
   let response
   try {
     response = await fetch(apiUrl(path), init)
-  } catch {
+  } catch (err) {
+    const stopped = abortError(signal, err)
+    if (stopped) throw stopped
     // Distinguished from a refusal on purpose -- see note 4 above. The
     // underlying error is deliberately not surfaced: fetch's message for a
     // network failure is browser-specific and means nothing to a user.
@@ -106,7 +119,9 @@ export async function apiFetchBlob(path, { headers, signal } = {}) {
   let response
   try {
     response = await fetch(apiUrl(path), { credentials: 'include', signal, headers: headersFor(headers) })
-  } catch {
+  } catch (err) {
+    const stopped = abortError(signal, err)
+    if (stopped) throw stopped
     announceReachability(false)
     throw new ApiError('The server could not be reached.', { isNetworkError: true })
   }
@@ -148,7 +163,7 @@ export function apiUpload(path, formData, { onProgress, signal } = {}) {
       }))
     }
     xhr.onerror = () => reject(new ApiError('The server could not be reached.', { isNetworkError: true }))
-    xhr.onabort = () => reject(new ApiError('Upload cancelled.', { status: 0 }))
+    xhr.onabort = () => reject(new ApiError('Upload cancelled.', { status: 0, code: 'aborted', isAbort: true }))
     xhr.send(formData)
   })
 }

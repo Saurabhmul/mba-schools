@@ -8,6 +8,8 @@
  * Every value here comes from the design file: 8px radius on controls, 12px on
  * cards and panes, #e2e8f0 as THE border colour, 14px as the default size.
  */
+import { useRef, useState } from 'react'
+
 import { Icon } from './Icons.jsx'
 
 // ---------------------------------------------------------------- buttons
@@ -178,6 +180,39 @@ export function ControlRow({ label, description, checked, onChange, disabled, lo
   )
 }
 
+/** Two or three ways into the same panel, one at a time.
+ *
+ *  A segmented control rather than a list with a rule through it: the case
+ *  library is nine rows on a screen whose first job is "upload this PDF", and
+ *  a teacher uploading for the first time should not have to scroll past
+ *  somebody else's cases to find the drop zone.
+ */
+export function Tabs({ options, value, onChange }) {
+  return (
+    <div role="tablist" className="inline-flex gap-1 rounded-lg bg-slate-100 p-1">
+      {options.map((o) => {
+        const active = o.value === value
+        return (
+          <button
+            key={o.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange?.(o.value)}
+            className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
+              active
+                ? 'bg-white text-slate-800 shadow-sm'
+                : 'text-slate-500 hover:text-slate-700'
+            }`}
+          >
+            {o.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 /** Card-style radio, for challenge strength and drafting mode. */
 export function ChoiceCards({ options, value, onChange, columns = 3 }) {
   const grid = { 2: 'sm:grid-cols-2', 3: 'sm:grid-cols-3', 4: 'sm:grid-cols-4' }
@@ -227,6 +262,62 @@ export function EmptyState({ title, children }) {
       <p className="text-sm font-semibold text-slate-700">{title}</p>
       {children && <div className="mx-auto mt-1 max-w-xl text-sm text-slate-500">{children}</div>}
     </div>
+  )
+}
+
+/** A value and a button that copies exactly it.
+ *
+ * For anything that is read off one screen and typed into another -- today a
+ * student's issued password, which is the only thing here whose handover has
+ * to be character-perfect. A hand-dragged selection over a twelve-character
+ * code picks up a trailing space often enough that the sign-in path has to
+ * tolerate one (``_submitted_password`` in ``server/auth/routes.py``); this is
+ * the other half of that fix, and the half that stops the mistake being made.
+ *
+ * **A failed copy selects the value instead of doing nothing.** The clipboard
+ * refuses outside a secure context and when the document is not focused, and a
+ * button that silently does nothing is worse than no button -- the faculty
+ * member hands over a password they believe they copied. The fallback leaves
+ * the value selected so Cmd/Ctrl+C finishes the job, and says so.
+ */
+export function CopyValue({ value, label = 'Copy' }) {
+  const [state, setState] = useState('idle')
+  const valueRef = useRef(null)
+
+  function selectValue() {
+    const node = valueRef.current
+    const selection = window.getSelection?.()
+    if (!node || !selection) return
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    selection.removeAllRanges()
+    selection.addRange(range)
+  }
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value)
+      setState('copied')
+      setTimeout(() => setState('idle'), 2000)
+    } catch {
+      selectValue()
+      setState('select')
+    }
+  }
+
+  return (
+    <span className="inline-flex items-center gap-2">
+      <code
+        ref={valueRef}
+        className="tvx-nums rounded bg-slate-100 px-1.5 py-0.5 text-sm font-semibold text-slate-800"
+      >
+        {value}
+      </code>
+      <button type="button" className={BTN_QUIET} onClick={copy}>
+        <Icon name={state === 'copied' ? 'tick' : 'copy'} />
+        {state === 'copied' ? 'Copied' : state === 'select' ? 'Press Cmd+C' : label}
+      </button>
+    </span>
   )
 }
 

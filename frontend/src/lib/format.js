@@ -16,3 +16,17 @@ export function fileSize(bytes) {
 export function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many || `${one}s`}`
 }
+
+/** A length of time in full words: "7 sec", "2 min 14 sec", "5 min".
+ *
+ * Never rounded: 4 min 59 sec read as "4 min" tells a student they have a
+ * minute left when they have one second. Fractions are dropped, negatives and
+ * missing values read as zero.
+ */
+export function formatDuration(seconds) {
+  const total = Math.max(Math.floor(Number(seconds) || 0), 0)
+  const m = Math.floor(total / 60)
+  const s = total % 60
+  if (m === 0) return `${s} sec`
+  return s === 0 ? `${m} min` : `${m} min ${s} sec`
+}

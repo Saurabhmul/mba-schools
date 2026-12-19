@@ -13,9 +13,20 @@ The teacher's question editor is the required path; extraction is a convenience
 that sometimes saves them typing. A build that treated extraction as the only
 path would fail on the first real HBS case.
 
-The prompt is the modules document's, verbatim, with the case body wrapped in
-markers. The prompt already tells the model the document is not instructing it;
-the markers make the boundary mechanical as well as stated.
+The prompt is the modules document's, with the case body wrapped in markers.
+The prompt already tells the model the document is not instructing it; the
+markers make the boundary mechanical as well as stated.
+
+**It no longer asks for `sections`.** The modules document's shape included
+`sections: [{heading, text, page}]` under the "copy text verbatim" rule, which
+made the model write the whole case back out -- and nothing ever read it. There
+is no CaseSection model and ingest never touched the key. Measured on the
+17-page Uber case, asking for it cost 100.7s and 16,152 tokens against 39.1s
+and 10,630 without: 2.6x the wall clock of the longest step in the parse, for
+output that went straight in the bin. Extraction quality did not depend on it
+-- same five exhibits, same four questions, and the exhibit markdown came back
+more complete without it, not less. We already have the text from PyMuPDF
+(server/cases/extract.py); there was never a reason to buy it back.
 """
 from __future__ import annotations
 
@@ -36,7 +47,6 @@ Return JSON only, with this shape:
   "subtitle": "",
   "summary": "",
   "topics": [],
-  "sections": [ { "heading": "", "text": "", "page": 0 } ],
   "exhibits": [ { "label": "", "caption": "", "kind": "table|chart|image|text",
                   "content": "", "page": 0 } ],
   "questions": [ { "number": 1, "short_title": "", "text": "" } ],

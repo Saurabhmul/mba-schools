@@ -119,6 +119,10 @@ class Tenant(db.Model):
 
 # ------------------------------------------------------------------ cases
 
+# Only "pdf" is accepted on upload now -- see server/cases/upload.py for why.
+# "docx" stays legal here because cases uploaded before that rule are still in
+# the table, still open, and still re-parse; narrowing the constraint would
+# strand them for no gain.
 CASE_SOURCE_FORMATS = ("pdf", "docx")
 CASE_STATUSES = ("uploaded", "extracting", "extracted", "confirmed", "failed")
 
@@ -245,6 +249,7 @@ class Case(db.Model):
             "licence_confirmed_at": iso_utc(self.licence_confirmed_at),
             "retention_until": iso_utc(self.retention_until),
             "created_at": iso_utc(self.created_at),
+            "updated_at": iso_utc(self.updated_at),
         }
 
 
@@ -824,6 +829,21 @@ class Assignment(db.Model):
     closes_at = db.Column(db.DateTime, nullable=True)
     time_limit_minutes = db.Column(db.Integer, nullable=True)
 
+    # --- exam conditions ------------------------------------------------
+    # How this lab is sat, not what the copilot says -- which is why these are
+    # here beside the window and the time limit rather than on
+    # ``GuardrailConfig``. A rail is compiled into the prompt and shown to the
+    # student as one of their rules; a screen rule is neither.
+    #
+    # Both default OFF. Nobody gets surprise proctoring, and a lab written
+    # before this existed keeps behaving exactly as it did.
+    integrity_recording = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+    integrity_auto_submit = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+    # The away-time budget (``integrity.MAX_AWAY_SECONDS``): counted time away,
+    # added up across the session, submits it when spent. Depends on
+    # auto-submit the way auto-submit depends on recording.
+    integrity_away_limit = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+
     retention_months = db.Column(db.Integer, nullable=False, default=12)
 
     created_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -839,6 +859,18 @@ class Assignment(db.Model):
     __table_args__ = (
         db.CheckConstraint("status IN ('draft','published')", name="ck_assignments_status"),
         db.CheckConstraint("retention_months IN (6,12,24)", name="ck_assignments_retention_months"),
+        # Auto-submit without recording would enforce on a count that can never
+        # be anything but zero. They are one switch, and the database says so.
+        db.CheckConstraint(
+            "integrity_auto_submit = false OR integrity_recording = true",
+            name="ck_assignments_auto_submit_needs_recording",
+        ),
+        # The budget submits a session, so it means nothing where submitting
+        # is off. One more link in the same chain.
+        db.CheckConstraint(
+            "integrity_away_limit = false OR integrity_auto_submit = true",
+            name="ck_assignments_away_limit_needs_auto_submit",
+        ),
         db.CheckConstraint("time_limit_minutes IS NULL OR time_limit_minutes > 0",
                            name="ck_assignments_time_limit"),
         db.CheckConstraint("closes_at IS NULL OR opens_at IS NULL OR closes_at > opens_at",
@@ -860,20 +892,26 @@ class Assignment(db.Model):
             "opens_at": iso_utc(self.opens_at), "closes_at": iso_utc(self.closes_at),
             "time_limit_minutes": self.time_limit_minutes,
             "retention_months": self.retention_months,
+            "integrity_recording": self.integrity_recording,
+            "integrity_auto_submit": self.integrity_auto_submit,
+            "integrity_away_limit": self.integrity_away_limit,
             "published_at": iso_utc(self.published_at),
+            # The lab list sorts on updated_at and shows it, so both instants
+            # travel with the row rather than being inferred from the window.
+            "created_at": iso_utc(self.created_at),
+            "updated_at": iso_utc(self.updated_at),
         }
 
 
 class AssignmentQuestion(db.Model):
     """Which question(s) this assignment asks.
 
-    **A join table, holding a list, while the UI enforces exactly one in v1.**
-    The Build Brief is explicit -- "One question per assignment -- do not let a
-    teacher assign four at once in v1" -- but the design file already supports
-    multi-select and pluralises its heading. So the schema is the design's and
-    the rule is the brief's: the compiler, the output validator's H1 check and
-    the evaluation rubric are all written against a single assigned question,
-    and relaxing the rule later is a UI change rather than a migration.
+    **A join table holding an ordered list, and the list is now used.** The
+    Build Brief asked for one question per assignment in v1; the product owner
+    has since asked for multi-select, so the compiler, the input and output
+    validators and the evaluation rubric all read every row here rather than
+    the first. ``ordinal`` is the order the teacher ticked them in, and it is
+    the order the copilot, the student's screen and the assessor all use.
     """
 
     __tablename__ = "assignment_questions"
@@ -937,10 +975,33 @@ class Session(db.Model):
     submitted_at = db.Column(db.DateTime, nullable=True)
     evaluated_at = db.Column(db.DateTime, nullable=True)
     published_at = db.Column(db.DateTime, nullable=True)
+    # Who ended it: 'student' | 'sweep' | 'proctoring'. A column rather than
+    # only an audit row, because the teacher's report is built from this table
+    # and "was this taken from them" belongs on the line they read. NULL on
+    # sessions written before this existed, and shown as unknown rather than
+    # guessed.
+    submitted_via = db.Column(db.String(20), nullable=True)
+
+    # --- proctoring, frozen at start ------------------------------------
+    # Copied from the assignment when the student starts, for the same reason
+    # ``guardrail_config_id`` is: a window can be days long, and publishing a
+    # lab can be re-run on a live assignment to move that window. Reading the
+    # assignment at enforcement time would let a teacher change the rules under
+    # a student who is already working.
+    integrity_recording = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+    integrity_auto_submit = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+    integrity_away_limit = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+    # The last device this session was seen on, for the teacher's line only.
+    # Enforcement reads the platform recorded on each departure instead -- see
+    # ``SessionIntegrityEvent.client_platform``.
+    client_platform = db.Column(db.String(16), nullable=True)
 
     turn_count = db.Column(db.Integer, nullable=False, default=0)
     extraction_attempt_count = db.Column(db.Integer, nullable=False, default=0)
     guardrail_stop_count = db.Column(db.Integer, nullable=False, default=0)
+    # Billable grounded requests spent in this session. Only ever non-zero in a
+    # lab whose teacher allowed information beyond the case.
+    web_search_count = db.Column(db.Integer, nullable=False, default=0)
 
     # --- conversation length -------------------------------------------
     # Cases are long and conversations get long too. Past about twenty turns
@@ -954,6 +1015,16 @@ class Session(db.Model):
     # implying it had the whole thing.
     context_summary = db.Column(db.Text, nullable=True)
     context_summary_through_turn = db.Column(db.Integer, nullable=True)
+
+    # --- the position the student is still writing ----------------------
+    # The committed versions live in ``positions``; this is the box they are
+    # typing in right now. It is persisted because it was not, and anything
+    # that ends a session without warning -- the timeout sweep, a closed tab,
+    # and now a third proctoring strike -- threw away half-written work
+    # silently. It is also evidence: what a student was part-way through
+    # saying when their time ran out is worth a teacher seeing.
+    position_draft = db.Column(db.Text, nullable=True)
+    position_draft_at = db.Column(db.DateTime, nullable=True)
 
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=utcnow, onupdate=utcnow)
@@ -980,6 +1051,25 @@ class Session(db.Model):
             "status <> 'published' OR evaluated_at IS NOT NULL",
             name="ck_sessions_published_implies_evaluated",
         ),
+        db.CheckConstraint(
+            "submitted_via IS NULL OR submitted_via IN ('student','sweep','proctoring')",
+            name="ck_sessions_submitted_via",
+        ),
+        # Auto-submit counts recorded departures, so without recording it could
+        # only ever fire on a count that is permanently zero. The same rule is
+        # enforced in the validator and asserted again in ``controls_for``.
+        db.CheckConstraint(
+            "integrity_auto_submit = false OR integrity_recording = true",
+            name="ck_sessions_auto_submit_needs_recording",
+        ),
+        db.CheckConstraint(
+            "integrity_away_limit = false OR integrity_auto_submit = true",
+            name="ck_sessions_away_limit_needs_auto_submit",
+        ),
+        db.CheckConstraint(
+            "client_platform IS NULL OR client_platform IN ('desktop','mobile')",
+            name="ck_sessions_client_platform",
+        ),
         db.Index("ix_sessions_tenant_status", "tenant_id", "status"),
         db.Index("ix_sessions_assignment", "assignment_id"),
         db.Index("ix_sessions_student", "student_user_id"),
@@ -992,9 +1082,11 @@ class Session(db.Model):
             "guardrail_config_id": self.guardrail_config_id,
             "started_at": iso_utc(self.started_at), "deadline_at": iso_utc(self.deadline_at),
             "submitted_at": iso_utc(self.submitted_at), "published_at": iso_utc(self.published_at),
+            "submitted_via": self.submitted_via,
             "turn_count": self.turn_count,
             "extraction_attempt_count": self.extraction_attempt_count,
             "guardrail_stop_count": self.guardrail_stop_count,
+            "web_search_count": self.web_search_count,
         }
 
 
@@ -1032,6 +1124,19 @@ class Turn(db.Model):
     ordinal = db.Column(db.Integer, nullable=False)
     role = db.Column(db.String(20), nullable=False)
     content = db.Column(db.Text, nullable=False)
+
+    # What a live search read, when the lab allowed one. Null on a student
+    # turn and on every turn that did not search.
+    #
+    # **The title and the domain are stored beside the URI on purpose.** The
+    # provider's grounding links are redirects that stop resolving after about
+    # a month, and this table is the record of assessment: a transcript opened
+    # years later still has to say where a claim came from.
+    sources = db.Column(JSONB(), nullable=True)
+    # Google's Search Suggestions, as returned. Displaying it is a condition of
+    # using Grounding with Google Search, so it is kept with the turn it
+    # belongs to rather than regenerated.
+    search_entry_html = db.Column(db.Text, nullable=True)
 
     # From ###META. Null on a student turn.
     rails = db.Column(JSONB(), nullable=True)
@@ -1119,6 +1224,12 @@ class Turn(db.Model):
         """
         return {"id": self.id, "ordinal": self.ordinal, "role": self.role,
                 "content": self.content, "seal": self.seal,
+                # The one piece of machinery the student SHOULD see. A sourced
+                # claim they cannot check is worse than no claim, and the
+                # suggestions chip is Google's condition for showing the
+                # grounded answer at all.
+                "sources": self.sources or [],
+                "search_entry_html": self.search_entry_html,
                 "created_at": iso_utc(self.created_at)}
 
     def to_teacher_dict(self) -> dict:
@@ -1295,6 +1406,105 @@ class ProvenanceCheck(db.Model):
 
 # -------------------------------------------------------------- evaluation
 
+class SessionIntegrityEvent(db.Model):
+    """One departure from the lab: when it started, when they came back.
+
+    The evidence half of exam conditions. Every control in the feature is
+    defeated by a second device, so the product is not prevention -- it is a
+    clean, countable record the teacher reads afterwards and decides about.
+    This table is that record, and everything else (the warnings, the
+    auto-submit, the teacher's one-line summary) is derived from it.
+
+    **One row per DEPARTURE, not per browser event.** Alt-tabbing fires
+    ``fullscreenchange`` and ``visibilitychange`` together; logging both would
+    tell a teacher a student left twelve times when they left six. The browser
+    therefore tracks a single "am I away" state and reports its two edges, and
+    ``ux_session_integrity_open_per_session`` -- a partial unique index over
+    the rows with no ``ended_at`` -- makes that a property of the database
+    rather than a promise from a client we do not control.
+
+    **Both timestamps are the SERVER's.** The browser says *that* the student
+    left, never *when* or *for how long* -- the only two numbers the teacher
+    actually reads. A duration computed from client-supplied bounds would be a
+    duration the student could choose.
+
+    **``counted`` is the strike, and it is not the same thing as the event.** A
+    departure under ``MIN_COUNTED_SECONDS`` is a blip, not an offence, so it is
+    recorded -- the teacher's total stays honest -- and does not count. The
+    threshold lives in ``server/lab/integrity.py`` and is applied there,
+    server-side, because a browser trusted with it is a browser that reports
+    every departure as 1.9 seconds long.
+
+    **``client_platform`` is on the departure, not the session.** acharya-ai
+    stamps it once per seat, which is right when a seat is one sitting at one
+    machine. A lab session legitimately spans days and devices -- begin on an
+    iPad, finish on a laptop -- so freezing it at session start would let a
+    student who began on a laptop be auto-submitted *on their phone*, which is
+    the exact harm the desktop-only rule exists to prevent.
+
+    A row with ``ended_at IS NULL`` is a student who never came back -- the
+    closed laptop. ``integrity_log.close_open`` ends it at submission, which is
+    what gives that case a duration at all.
+    """
+
+    __tablename__ = "session_integrity_events"
+
+    id = db.Column(db.Integer, primary_key=True)
+    session_id = db.Column(db.Integer, db.ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False)
+    # Denormalised from the session so the teacher's read is tenant-scoped in
+    # the same breath as every other query here, rather than through a join.
+    tenant_id = db.Column(db.Integer, db.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    # Whichever signal flipped the away-state first: 'fullscreen_exit' or
+    # 'focus_loss'. A label on one departure, never a second departure.
+    kind = db.Column(db.String(24), nullable=False)
+    started_at = db.Column(db.DateTime, nullable=False)
+    ended_at = db.Column(db.DateTime, nullable=True)
+    # Decided server-side, on the return edge, when the measured length is
+    # finally known. Only ever revised upward.
+    counted = db.Column(db.Boolean, nullable=False, server_default=db.text("false"), default=False)
+    # The device this particular departure happened on. Enforcement reads this.
+    client_platform = db.Column(db.String(16), nullable=True)
+
+    session = db.relationship("Session", backref=db.backref("integrity_events", lazy="dynamic"))
+
+    __table_args__ = (
+        db.CheckConstraint(
+            "kind IN ('fullscreen_exit','focus_loss')",
+            name="ck_session_integrity_events_kind",
+        ),
+        db.CheckConstraint(
+            "ended_at IS NULL OR ended_at >= started_at",
+            name="ck_session_integrity_events_ends_after_start",
+        ),
+        db.CheckConstraint(
+            "client_platform IS NULL OR client_platform IN ('desktop','mobile')",
+            name="ck_session_integrity_events_platform",
+        ),
+        db.Index("ix_session_integrity_events_session", "session_id", "started_at"),
+        db.Index("ix_session_integrity_events_tenant", "tenant_id"),
+        # At most one departure in flight per session. The client already
+        # tracks a single away-state; this is what stops a double-fired
+        # listener, a retried POST or a second tab turning one into two.
+        db.Index(
+            "ux_session_integrity_open_per_session", "session_id", unique=True,
+            postgresql_where=db.text("ended_at IS NULL"),
+        ),
+    )
+
+    def to_dict(self) -> dict:
+        seconds = None
+        if self.ended_at is not None:
+            seconds = max(int((self.ended_at - self.started_at).total_seconds()), 0)
+        return {
+            "kind": self.kind,
+            "started_at": iso_utc(self.started_at),
+            "ended_at": iso_utc(self.ended_at),
+            "seconds": seconds,
+            "counted": self.counted,
+            "client_platform": self.client_platform,
+        }
+
+
 EVAL_DIMENSIONS = ("commitment", "defence", "evidence", "independence", "tradeoffs")
 
 
@@ -1462,6 +1672,9 @@ class LlmUsage(db.Model):
 
     input_tokens = db.Column(db.Integer, nullable=False, default=0)
     output_tokens = db.Column(db.Integer, nullable=False, default=0)
+    # Grounded requests. Billed per request rather than per token, so the two
+    # token columns above cannot account for them.
+    web_searches = db.Column(db.Integer, nullable=False, default=0)
     attempts = db.Column(db.Integer, nullable=False, default=1)
     used_fallback = db.Column(db.Boolean, nullable=False, default=False)
     latency_ms = db.Column(db.Integer, nullable=True)

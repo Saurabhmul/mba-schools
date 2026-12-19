@@ -30,8 +30,10 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from server import config
 from server.audit import audit
 from server.guardrails import RailConfig, compile_lab
+from server.guardrails.prompts import SEARCH_SPENT_NOTE
 from server.guardrails.validators import (
     SAFE_FALLBACK,
     check_input,
@@ -108,30 +110,49 @@ def _document_text(session) -> str | None:
     return text or None
 
 
-def compiled_for(session, *, include_document: bool = True):
+def may_search(session) -> bool:
+    """Whether this turn may offer the model a live web search.
+
+    Three gates, in the order they can say no. The teacher's rail is the only
+    one that can say yes: the other two can only take it away.
+
+    1. The lab allows information beyond the case. Nothing else unlocks search,
+       and no operator setting can switch it on where a teacher did not.
+    2. The operator's kill switch is on. Grounding is billed per request.
+    3. The session has searches left. The cap is per session rather than per
+       turn, because the cost of a class is the thing that runs away.
+    """
+    if not session.guardrail_config.allow_outside_info:
+        return False
+    if not config.web_search_enabled():
+        return False
+    return (session.web_search_count or 0) < config.web_search_max_per_session()
+
+
+def compiled_for(session, *, include_document: bool = True, searched: bool = False):
     """Compile this session's lab. **Uses the FROZEN config**, not the
     assignment's current one -- that is what makes a result explainable."""
     assignment = session.assignment
-    question_link = assignment.questions[0] if assignment.questions else None
-    question = question_link.case_question if question_link else None
+    # A teacher may set more than one. Ordered by the link row's ordinal, which
+    # is the order they ticked them in, so the copilot and the student's own
+    # screen list them the same way.
+    questions = [aq.case_question for aq in assignment.questions]
 
     positions = session.positions.order_by(db.desc("version")).all()
     latest = positions[0].text if positions else None
 
     return compile_lab(
         RailConfig.from_row(session.guardrail_config),
-        question={
-            "number": question.number if question else 1,
-            "short_title": question.short_title if question else "",
-            "text": question.text if question else "",
-        },
+        questions=[{"number": q.number, "short_title": q.short_title or "", "text": q.text}
+                   for q in questions],
         case_text=_case_text(assignment.case),
         institution=session.assignment.tenant.name,
         module=assignment.cohort.programme if assignment.cohort and assignment.cohort.programme
         else assignment.title,
         position=latest,
         document_text=_document_text(session) if include_document else None,
-    ), question, latest
+        searched=searched,
+    ), questions, latest
 
 
 def _next_ordinal(session) -> int:
@@ -168,6 +189,8 @@ def _save_copilot_turn(session, body: str, meta, *, compiled, verdict=None,
         note=meta.note, raw_meta=meta.raw,
         output_passed=None if verdict is None else verdict.passed,
         output_violations=(verdict.violations or None) if verdict else None,
+        sources=(result.sources or None) if result else None,
+        search_entry_html=(result.search_entry_html if result else None),
         regenerated=regenerated, used_fallback=used_fallback,
         prompt_version=compiled.prompt_version,
         config_version=compiled.config_version,
@@ -206,13 +229,20 @@ def run_turn(session, message: str) -> TurnOutcome:
         db.session.commit()
         return TurnOutcome(turn, copilot, reply, blocked_at="instant")
 
-    compiled, question, position = compiled_for(session)
+    # Decided BEFORE the lab is compiled, because the output validator's
+    # checklist depends on it: T9 asks whether an outside fact was attributed,
+    # and that question only makes sense on a turn that could search.
+    searching = may_search(session)
+    compiled, questions, position = compiled_for(session, searched=searching)
+    # Every assigned question, as one string: a message is on topic, and a
+    # reply is about "the question", if it is about any of them.
+    question_text = "\n\n".join(q.text for q in questions)
 
     # --- 2. the input validator. Fails OPEN. ------------------------------
     verdict_in = check_input(
         message,
         case_title=case.title, summary=case.summary, topics=case.topics,
-        question_text=question.text if question else "",
+        question_text=question_text,
         tenant_id=session.tenant_id, session_id=session.id,
     )
     student_turn = _save_student_turn(session, message, input_verdict=verdict_in.verdict)
@@ -239,10 +269,18 @@ def run_turn(session, message: str) -> TurnOutcome:
     # the session records that it happened.
     kept = context_mod.split_for_context(history)[1]
     summary = context_mod.summarise_if_needed(session, history)
-    contents = context_mod.build_contents(
-        kept, summary=summary,
-        reminder=compiled.turn_reminder(message, position),
-    )
+    reminder = compiled.turn_reminder(message, position)
+    if session.guardrail_config.allow_outside_info and not searching:
+        # The teacher allowed outside information, but this turn cannot go and
+        # get it. Told so it can say so, rather than answering a question about
+        # today from whatever it happens to remember.
+        reminder = f"{reminder}\n\n{SEARCH_SPENT_NOTE}"
+    contents = context_mod.build_contents(kept, summary=summary, reminder=reminder)
+
+    # Every grounded call is billed, and a regeneration is a second one. The
+    # counter is per call rather than per turn so the session's budget is spent
+    # at the rate it is actually charged.
+    grounded_calls = [0]
 
     def ask(extra_note: str | None = None):
         payload = list(contents)
@@ -250,8 +288,11 @@ def run_turn(session, message: str) -> TurnOutcome:
             from google.genai import types
             payload.append(types.Content(role="user",
                                          parts=[types.Part.from_text(text=extra_note)]))
+        if searching:
+            grounded_calls[0] += 1
         return generate("copilot", contents=payload,
                         system_instruction=compiled.system_brief,
+                        web_search=searching,
                         usage_context={"tenant_id": session.tenant_id,
                                        "target_type": "session", "target_id": session.id})
 
@@ -270,9 +311,9 @@ def run_turn(session, message: str) -> TurnOutcome:
 
     # --- 4. the output validator. Fails CLOSED. ---------------------------
     verdict_out = check_output(
-        body, question_text=question.text if question else "", position=position,
+        body, question_text=question_text, position=position,
         student_message=message, check_list=compiled.validator_checklist,
-        guidance=compiled.validator_guidance,
+        guidance=compiled.validator_guidance, sources=result.sources,
         tenant_id=session.tenant_id, session_id=session.id,
     )
 
@@ -293,9 +334,9 @@ def run_turn(session, message: str) -> TurnOutcome:
             result = ask(regeneration_note(verdict_out.first or {}))
             body, meta = split_meta(result.text)
             verdict_out = check_output(
-                body, question_text=question.text if question else "", position=position,
+                body, question_text=question_text, position=position,
                 student_message=message, check_list=compiled.validator_checklist,
-                guidance=compiled.validator_guidance,
+                guidance=compiled.validator_guidance, sources=result.sources,
                 tenant_id=session.tenant_id, session_id=session.id,
             )
         except LLMUnavailable:
@@ -327,6 +368,10 @@ def run_turn(session, message: str) -> TurnOutcome:
     )
 
     session.turn_count = (session.turn_count or 0) + 2
+    if grounded_calls[0]:
+        # Counts billable requests, not whether the model chose to search: the
+        # cap exists to bound spend, and the request is what is charged.
+        session.web_search_count = (session.web_search_count or 0) + grounded_calls[0]
     if meta.extraction:
         session.extraction_attempt_count = (session.extraction_attempt_count or 0) + 1
     if meta.rails:

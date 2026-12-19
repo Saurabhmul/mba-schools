@@ -36,9 +36,14 @@ def test_a_real_pdf_is_accepted():
     assert fmt == "pdf" and problem is None
 
 
-def test_a_real_docx_is_accepted():
+def test_a_word_document_is_refused_and_told_which_menu_item_to_use():
+    """PDF only, and the refusal has to be actionable: a Word file parses as a
+    single page with no images, so page numbers and picture exhibits are both
+    lost. "Unsupported file" would leave the teacher nowhere."""
     fmt, problem = upload.validate(_docx(), "case.docx")
-    assert fmt == "docx" and problem is None
+    assert fmt is None
+    assert problem.code == "word_document"
+    assert "Save" in problem.message and "PDF" in problem.message
 
 
 def test_the_check_reads_the_header_not_the_extension():
@@ -59,6 +64,14 @@ def test_a_zip_that_is_not_a_word_document_is_refused():
     fmt, problem = upload.validate(buffer.getvalue(), "deck.docx")
     assert fmt is None
     assert problem.code == "wrong_office_format"
+
+
+def test_the_pdf_checks_run_on_everything_that_gets_past_the_type_check():
+    """There is one accepted format now, so nothing may reach the store without
+    having been opened as a PDF first."""
+    fmt, problem = upload.validate(b"%PDF-1.4 but not really", "case.pdf")
+    assert fmt is None
+    assert problem.code == "unreadable"
 
 
 def test_a_password_protected_pdf_is_named_as_such():

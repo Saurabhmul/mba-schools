@@ -35,6 +35,12 @@ PERMISSIONS = frozenset({
     "session:own",
     # Institution
     "tenant:settings:view", "tenant:settings:manage",
+    # Exam conditions are carved out of ``tenant:settings:manage`` on
+    # purpose. The rest of the institution's settings are governance --
+    # retention, residency -- and belong to an administrator. How a case is
+    # sat is a teaching decision, and the professor who wants it is the one
+    # holding the class.
+    "tenant:exam:manage",
     # Platform
     "platform:tenants", "platform:audit",
 })
@@ -47,7 +53,7 @@ _FACULTY = frozenset({
     "student:view", "student:manage", "student:credentials",
     "evaluation:view", "evaluation:manage", "evaluation:override", "evaluation:publish",
     "report:view", "report:export",
-    "tenant:settings:view",
+    "tenant:settings:view", "tenant:exam:manage",
 })
 
 # Everything a faculty member can do, plus managing staff and the institution's
